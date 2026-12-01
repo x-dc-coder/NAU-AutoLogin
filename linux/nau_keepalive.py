@@ -51,6 +51,13 @@ from typing import Final
 from dataclasses import dataclass
 from datetime import datetime
 
+# dataclass 的 slots 形参自 Python 3.10 起才存在。目标部署环境 (树莓派 dc-pi 与
+# gpu220) 均为 Python 3.8 / Ubuntu 20.04，硬写 slots=True 会在 import 期抛
+# TypeError: dataclass() got an unexpected keyword argument 'slots'，
+# 令整个守护进程无法启动。Settings 是不可变值对象，slots 只省内存、不改语义，
+# 故在旧解释器上退化为普通 frozen dataclass。
+_DATACLASS_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
+
 # nau_core / nau_auth 位于仓库根目录; 兼容两种落位: 仓库内 linux/ 子目录运行,
 # 或安装后与 linux/ 同级的平铺布局。两种布局都把仓库根加进 sys.path。
 _HERE = Path(__file__).resolve().parent
@@ -110,7 +117,7 @@ class CycleResult(enum.Enum):
     NO_LINK = "no_link"          # 无到门户的路由 (wlan 未连上/链路未就绪)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **_DATACLASS_SLOTS)
 class Settings:
     """运行配置 (config.ini 策略参数 + .env 凭据, 解析后不可变)"""
     portal_ip: str
