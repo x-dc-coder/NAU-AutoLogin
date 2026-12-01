@@ -1,20 +1,20 @@
-# NAU-AutoLogin 依赖
+# NAU-AutoLogin 第三方依赖
 #
-# 重要：主程序不依赖任何第三方库。
-#   nau_autologin.pyw   纯标准库（Windows 保活）
-#   session_manager.py  纯标准库（门户会话管理）
-#   sessions.py         纯标准库
-#   diagnose.py         纯标准库
-#   linux/nau_keepalive.py  纯标准库（树莓派保活）
+# 依赖面收敛：只有 nau_auth.py（CAS OAuth 认证实现）需要以下第三方库。
+# 其余全部模块均为纯标准库，不装本文件里的任何包也能正常判活与保活：
+#   nau_core.py            纯标准库（HTTP / 门户协议 / 判活 / 单会话注销 / MAC·IPv6 解析）
+#   nau_autologin.pyw      纯标准库（Windows 保活守护）
+#   linux/nau_keepalive.py 纯标准库（树莓派保活守护）
+#   session_manager.py     纯标准库（门户会话管理兼容层，委托 nau_core）
+#   sessions.py            纯标准库（会话管理命令行工具）
+#   diagnose.py            纯标准库（多维只读自检）
 #
-# 仅 CAS OAuth 自动登录脚本需要以下第三方库：
-#   nau_portal_login.py
-# 它用于把「CAS 统一身份认证 → eportal 授权」这一步自动化，含验证码识别。
-# 如果只跑保活、不启用自动登录，可以不安装这些依赖
-# （portal_login 会退回直连方式，失败时提示手动浏览器认证）。
+# 未安装本文件依赖时的行为：判活、保活、会话管理全部照常工作，
+# 仅 CAS OAuth 自动登录不可用，守护进程会在日志中明确报告认证依赖缺失。
+# Linux 安装脚本因此把 venv/依赖安装失败降级为警告而非中止安装。
 
 # ---------------------------------------------------------------------------
-# CAS 自动登录（nau_portal_login.py）
+# CAS OAuth 认证（唯一依赖方：nau_auth.py）
 # ---------------------------------------------------------------------------
 
 # HTTP 会话与 Cookie 管理

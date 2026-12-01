@@ -2,15 +2,15 @@
 # NAU-AutoLogin Linux 保活守护配置 (树莓派 / 单无线链路场景)
 # 凭据 (学号/密码) 不在本文件: 复制根目录 .env.example 为 .env 填写
 # 部署: sudo ./deploy/install.sh (配置落位 ~/.nau-autologin/config.ini)
+#
+# 认证方式已统一为 CAS OAuth 单一链路 (nau_auth.login)，旧 drcom / legacy
+# 明文登录分支已删除，因此本文件不再提供认证后端选择开关。
 # ========================================================
 
 [portal]
 # 校园网门户认证服务器 IP (2026-11 网络改造后南审为 10.255.252.12 哆点;
-# 旧自服务门户 10.255.254.23; 环境变量 NAU_PORTAL_IP 可覆盖)
+# 旧自服务门户 10.255.254.23 已完全不可达; 环境变量 NAU_PORTAL_IP 可覆盖)
 portal_ip = 10.255.252.12
-
-# 认证后端: auto 按门户首页指纹自动识别 | drcom (哆点 /drcom/login) | legacy (旧 /api/portal/v1/login)
-auth_type = auto
 
 # 保活/检测周期（秒）: 断网后按该周期重试登录, 登录失败时指数退避 (上限 300s)
 check_interval = 30
@@ -22,3 +22,17 @@ detect_url = http://connect.rom.miui.com/generate_204
 # 2026-11-19 实测 v4 上游 12%~14% 丢包 / 200ms+ RTT, 而 v6 0 丢包 / 16ms;
 # 留空则禁用 v6 补测 (v4 失败即视为掉线)
 detect_url_v6 = http://cp.cloudflare.com/generate_204
+
+[cas]
+# CAS OAuth 认证参数 (与 Windows config.ini 的 [cas] 段同名同义)
+# 注意: 这两项必须留在 [cas] 段 —— nau_keepalive.load_settings 从 [cas] 读取,
+# 写进 [portal] 不会被识别 (会静默退回默认值)。
+
+# 是否允许 CAS OAuth 认证请求走系统代理 (默认 false = 直连)
+# 与 .env 的 NAU_USE_PROXY 是同一开关: 环境变量存在时优先, 未设置才读本项;
+# 二者都缺失按 false 处理。开启后若系统代理在别的网卡上, 绑定源 IP 会失败。
+use_proxy = false
+
+# 验证码识别失败时的最大重试轮数 (每轮都重新 GET 登录页取新的 execution token,
+# 旧 token 一次性失效, 复用必失败)
+max_captcha_retry = 15

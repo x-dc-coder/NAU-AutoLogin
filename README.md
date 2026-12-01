@@ -33,22 +33,35 @@ NAU-AutoLogin 是专为南京审计大学（NAU）校园网环境打造的高稳
 ```
 NAU-AutoLogin/
 ├── .env                  # 敏感认证凭据 (chmod 0600，严禁提交至公共仓库)
-├── .env.example          # 凭据示例模板
+├── .env.example          # 凭据示例模板 (含 NAU_USE_PROXY 代理开关说明)
 ├── .gitignore            # Git 忽略配置
-├── config.ini            # 运行策略配置 (网卡名称、检测周期、AP 优选参数等)
-├── requirements.txt      # 第三方依赖声明 (仅 CAS 自动登录需要，保活本身零依赖)
-├── nau_autologin.pyw     # 核心守护进程 (pythonw 静默常驻、双网卡调度、AP 优选)
-├── nau_portal_login.py   # CAS OAuth 自动登录 (AES 密码加密 + 验证码 OCR，需第三方库)
-├── diagnose.py           # 多维只读自检与 AP 诊断工具 (单次运行输出完整状态)
-├── session_manager.py    # 门户会话管理 (在线列表/强制下线/IP 交接清理, 纯标准库跨平台)
+├── config.ini            # Windows 运行策略配置 (网卡/检测周期/AP 优选/[cas]/会话清理)
+├── requirements.txt      # 第三方依赖声明 (仅 nau_auth.py 需要，其余模块纯标准库)
+│
+│  ── 平台无关核心层 ──────────────────────────────────────────
+├── nau_core.py           # 核心层：HTTP(强制直连/可绑源 IP)、门户协议、判活、
+│                         #   单会话定向注销、MAC·IPv6 解析 (纯标准库，双平台共用)
+├── nau_auth.py           # CAS OAuth 认证唯一实现 (AES 密码加密 + 验证码 OCR，需第三方库)
+├── session_manager.py    # 门户会话管理兼容薄壳 (委托 nau_core，纯标准库)
 ├── sessions.py           # 会话管理命令行工具 (列表/下线/流量巡检/历史详单)
+├── diagnose.py           # 多维只读自检与 AP 诊断工具 (委托 nau_core，单次运行输出完整状态)
+│
+│  ── 平台入口 ────────────────────────────────────────────────
+├── nau_autologin.pyw     # Windows 守护进程 (pythonw 静默常驻、双网卡调度、AP 优选)
+├── nau_portal_login.py   # CLI 薄壳 (委托 nau_auth/nau_core，供手动单次登录与排障)
 ├── linux/                # Linux (树莓派) 部署
-│   ├── nau_keepalive.py  # Linux 保活守护入口 (探测→登录→保活, 复用 session_manager)
-│   └── config.ini.example # Linux 配置模板 (portal_ip / check_interval / 探针)
+│   ├── nau_keepalive.py  # Linux 保活守护入口 (探测→CAS 登录→保活，复用同一 nau_auth/nau_core)
+│   └── config.ini.example # Linux 配置模板 (portal_ip / check_interval / 探针 / use_proxy)
+│
+│  ── 部署与文档 ──────────────────────────────────────────────
 ├── deploy/               # Linux 部署与升级
 │   ├── nau-autologin.service # systemd 单元模板 (install.sh 渲染占位符)
-│   └── install.sh        # 幂等安装/升级脚本 (releases 软链原子切换, 失败回滚)
+│   └── install.sh        # 幂等安装/升级脚本 (契约校验 → 软链原子切换 → 失败回滚)
+├── deploy.yml            # 部署契约声明 (required_paths / env_keys / health_marker)
 ├── install.ps1           # Windows PowerShell 运维管理脚本 (部署自启、状态、停止等)
+├── docs/                 # 设计与修复规范文档
+│   └── FIX_SPEC_2026-12.md   # 本次重构契约 (门户实测事实 F1~F12、模块接口、需求落点)
+├── tests/                # 单元测试 (pytest，全部通过注入假 transport 实现，不访问真实网络)
 └── README.md             # 本文档
 ```
 
@@ -68,16 +81,20 @@ NAU_PORTAL_API=http://10.255.252.12:803/eportal/portal/
 NAU_WLAN_AC_IP=10.255.255.22
 NAU_CAS_BASE=https://cas.nau.edu.cn
 NAU_OAUTH_CLIENT_ID=1567822621675417600
+NAU_OAUTH_CALLBACK=http://10.255.252.12:801/eportal/portal/oauth/login
 NAU_DETECT_URL=http://connect.rom.miui.com/generate_204
+
+# 代理开关：默认 0 关闭（详细说明见第八节）
+NAU_USE_PROXY=0
 ```
 
-> 2026-11 校园网改造：旧自服务门户 `10.255.254.23` 已下线，
-> 现为深澜 eportal（`10.255.252.12`）。旧地址不再可用。
+> 2026-11 校园网改造：旧自服务门户 `10.255.254.23` 已实测完全不可达（ConnectTimeout），
+> 现为深澜 eportal（`10.255.252.12`）。旧地址不再可用，相关自服务接口已从本文档移除。
 
 ### 2. 安装依赖（可选，仅自动登录需要）
 
-**保活主程序零第三方依赖**，只跑保活无需安装任何东西。
-只有 CAS OAuth 自动登录（`nau_portal_login.py`）需要额外依赖：
+**除 `nau_auth.py` 外的所有模块都是纯标准库**，只跑判活与保活无需安装任何东西。
+第三方依赖的唯一使用方是 CAS OAuth 认证实现 `nau_auth.py`：
 
 ```bash
 pip install -r requirements.txt
@@ -87,8 +104,9 @@ pip install -r requirements.txt
 其中 `ddddocr` 用于识别 CAS 登录验证码，会连带安装
 `numpy` / `onnxruntime` / `opencv-python`（Linux 上为 `opencv-python-headless`）。
 
-不装也能运行：主程序调用自动登录失败时会退回直连方式，
-再失败则在报表中提示手动浏览器认证，不会静默丢数据。
+依赖在 `nau_auth` 内部**延迟导入**，未安装时不影响模块导入与判活：
+`nau_core` / 两个平台的守护进程 / `diagnose` / `sessions` 全部可正常运行，
+仅自动登录这一步会返回明确的“认证依赖缺失”信息，不会静默失败。
 
 ### 3. 检查与调整运行策略 (`config.ini`)
 根据本机实际网卡名称配置：
@@ -163,12 +181,15 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
 
 守护进程为每个网卡在本地 `state.json` 中记录最近使用过的 IP。当本次登录的 IP
 与历史记录不一致时（DHCP 续租、AP 优选重连、睡眠唤醒、重启换 IP），自动把旧 IP
-的残留会话强制下线：
+的残留会话**按单条会话定向注销**（`nau_core.cleanup_stale`）：
 
 - **只清理"本账号在线列表中存在"的旧 IP**，绝不会误伤其他设备（树莓派/笔记本/手机）；
+- 注销时携带 `wlan_user_ip` + `wlan_user_mac`，只针对这一条会话，**不再整账号注销**——
+  不带参数调用 `logout` 会把账号下所有设备一起踢下线；
+- 旧 IP 的 MAC 从账号在线列表里现查，查不到就跳过（绝不猜）；
 - 当前 IP 永不下线，旧 IP 已被 DHCP 回收时自动跳过；
 - IP 未变化时零 HTTP 开销；
-- 清理失败只记日志，不影响保活主流程；
+- 每条注销都会重新拉取在线列表复核（服务端返回值不可信），失败只记日志，不影响保活主流程；
 - 可在 `config.ini` 的 `[session_mgmt]` 段中关闭或调整记忆深度。
 
 ### 3. sessions.py 会话管理工具（手动清理其他设备的幽灵会话）
@@ -199,14 +220,20 @@ python "$env:USERPROFILE\.nau-autologin\sessions.py" -k 10.200.34.163
 python "$env:USERPROFILE\.nau-autologin\sessions.py" -w
 ```
 
-### 4. 门户自服务接口备忘（实测于认证服务器）
+### 4. 门户接口速查（2026-12 实测）
 
-| 方法 | 路径 | 用途 |
+旧自服务门户 `10.255.254.23` 的 `/api/selfservice/*` 系列接口已完全不可达
+（ConnectTimeout），相关表格已删除。当前统一走 eportal API（`10.255.252.12:803`）：
+
+| 方法 | 路径 | 行为要点 |
 |---|---|---|
-| GET | `/api/selfservice/v1/online` | 在线会话列表（含 id/IP/MAC/区域/流量/时长） |
-| POST | `/api/selfservice/v1/online/kick/{id}` | 强制下线指定会话 |
-| GET | `/api/selfservice/v1/acctdetail/{YYYYMM}` | 历史会话详单 |
-| GET | `/api/selfservice/v1/authlog` | 认证日志 |
+| GET | `mac/find?find_mac=1&user_account=X` | 账号级**全量**在线会话（含手机、树莓派等所有设备） |
+| GET | `online_list` | 按**请求来源 IP** 反查，参数 `wlan_user_ip` 被服务端忽略 |
+| POST | `logout` | 同时带 `wlan_user_ip`+`wlan_user_mac` 才只注销该单条会话；不带则注销账号下全部会话 |
+
+> 注意：`logout` 对任意参数都返回 `{"result":1,"msg":"Radius注销成功！"}`，
+> 返回值不代表真的注销成功，因此 `nau_core.logout()` 会重新拉取在线列表复核，
+> 并强制要求 ip 与 mac 同时非空——绝不发匿名 logout。
 
 ---
 
@@ -221,30 +248,37 @@ python "$env:USERPROFILE\.nau-autologin\sessions.py" -w
 
 ## 七、Linux 部署（树莓派 dc-pi / i-NAU 门户保活）
 
-面向树莓派等单 `wlan0` 链路设备的**最小保活守护**：`探测外网（204 探针超时 / 被 302 劫持到门户 = 掉线）→ POST 门户登录 → 按 `check_interval` 周期保活`。被踢下线（如手动 kick 自身 IP）后一个周期内自动重登。纯标准库实现，无任何第三方运行时依赖。
+面向树莓派等单 `wlan0` 链路设备的**最小保活守护**：`探测外网（204 探针超时 / 被 302 劫持到门户 = 掉线）→ CAS OAuth 登录 → 按 `check_interval` 周期保活`。被踢下线（如手动 kick 自身 IP）后一个周期内自动重登。
+
+核心逻辑（HTTP、门户协议、判活、单会话注销）来自 `nau_core.py`，认证来自 `nau_auth.py`，
+与 Windows 守护**共用同一份实现**，没有第二套认证逻辑。`nau_core` 与守护进程为纯标准库，
+仅 `nau_auth` 的 CAS 登录需要 `requirements.txt` 中的第三方库。
 
 **明确不做**（Windows 场景专属）：双网卡故障转移、有线抢占、AP 优选、托盘/单实例互斥体、`sessions.py` 移植。
 
-### 认证后端（`auth_type`，2026-11 网络改造）
+### 认证方式（统一 CAS OAuth）
 
-南审门户已切换到 **Dr.COM 哆点**（`10.255.252.12`）。旧自服务门户（`10.255.254.23`）仍可达，但不再认可新 DHCP 地址：`/api/selfservice/*` 返回 `403 无此用户`，登录返回 `io_reply_code=4 请重新获取地址!`。守护按 `auth_type` 分发，默认 `auto` 依据门户首页指纹自动识别：
+Windows 与 Linux 共用同一套认证实现，**没有**后端分支可选，也没有 `auth_type` 配置项：
 
-| 值 | 登录请求 | 成功判定 |
+| 环节 | 实现 | 说明 |
 |---|---|---|
-| `auto`（默认） | 按指纹选 `drcom` / `legacy` | — |
-| `drcom` | `POST /drcom/login`，表单 `DDDDD`/`upass`/`0MKKey`/`v4ip` | 返回 `Dr.COMWebLoginID_3.htm`；`msga='clientip online'` 视为该出口 IP 已在线 |
-| `legacy` | `POST /api/portal/v1/login` | `reply_code=0` |
+| 认证 | `nau_auth.login(cfg, source_ip=...)` | CAS 统一身份认证 → eportal OAuth 授权，AES-CBC 加密密码 + 验证码 OCR |
+| 判活 | `nau_core.is_online(ip, source_ip=...)` | 以 `online_list` 按来源 IP 反查为唯一依据 |
 
-Dr.COM 的表单必须 `application/x-www-form-urlencoded`（`session_manager.http_request` 对 dict 走 JSON 编码，守护内部已显式 encode）。
+旧的 `drcom`（`POST /drcom/login`）与 `legacy`（`POST /api/portal/v1/login`）明文登录分支已**彻底删除**：
+它们既不绑源 IP，也无法区分“账号在线”与“本出口在线”，在多设备场景下会误判。
+
+判活**不再**依赖静态页标记：`3.htm` 是静态页，`Dr.COMWebLoginID_3` 字样在 `1.htm`/`2.htm`/`3.htm` 中均存在，
+`Gno=02` 与在线状态无关，用它们判定会恒判“已在线”。
 
 ### 1. 文件与目录约定
 
 | 路径 | 说明 |
 |---|---|
-| `linux/nau_keepalive.py` | 守护入口：探测 → 登录 → 保活；处于掉线分支时才登录，Dr.COM 用 `3.htm` 成功页核验，旧门户用 `PortalSessionManager` 查在线列表 |
-| `linux/config.ini.example` | 配置模板：`portal_ip` / `auth_type` / `check_interval` / 探测 URL |
+| `linux/nau_keepalive.py` | 守护入口：探测 → CAS 登录 → 保活；仅在掉线分支才登录，登录结果以 `nau_core.is_online()` 复核 |
+| `linux/config.ini.example` | 配置模板：`portal_ip` / `check_interval` / 探测 URL / `use_proxy` / `max_captcha_retry` |
 | `deploy/nau-autologin.service` | systemd 单元模板（`Restart=always`、`WantedBy=multi-user.target`，由安装脚本渲染） |
-| `deploy/install.sh` | 幂等安装/升级：解包 → venv（纯标准库自动跳过）→ 写配置 → `systemctl restart` → 健康检查 |
+| `deploy/install.sh` | 幂等安装/升级：解包 → **契约校验**（`deploy.yml` 的 `required_paths`，缺失即中止）→ venv（可选，失败仅告警）→ 写配置 → `systemctl restart` → 健康检查 |
 | `/opt/nau-autologin/releases/<ver>/` | 各版本完整解包 |
 | `/opt/nau-autologin/current` | 指向当前版本的软链（原子切换，健康检查失败自动回滚） |
 | `~/.nau-autologin/{config.ini,.env}` | 配置与凭据落位（跨版本保留，安装脚本永不覆盖） |
@@ -284,4 +318,68 @@ sudo ./deploy/install.sh nau-autologin-1.1.0-linux.tar.gz   # 升级 = 解包新
 
 ### 5. CI/CD 打包约定（供后续 Release 流水线收口）
 
-tar 包名为 `nau-autologin-<ver>-linux.tar.gz`，内容为仓库根目录**平铺**（或单一顶层目录，安装脚本两者兼容），必须包含：`session_manager.py`、`linux/nau_keepalive.py`、`linux/config.ini.example`、`.env.example`。链路：打 tag → GitHub Actions 打包发 Release → pi 定时拉取 → `install.sh` 原子切换 → 失败自动回滚。
+tar 包名为 `nau-autologin-<ver>-linux.tar.gz`，内容为仓库根目录**平铺**（或单一顶层目录，安装脚本两者兼容）。
+
+必需文件清单以 `deploy.yml` 的 `required_paths` 为唯一契约，当前为：
+
+```
+session_manager.py  nau_core.py  nau_auth.py
+linux/nau_keepalive.py  linux/config.ini.example  .env.example
+```
+
+`deploy/install.sh` 会直接解析 `deploy.yml` 逐项校验，任一缺失即中止安装（并在报错里列出全部缺失项）；
+`deploy.yml` 本身缺失时回退到脚本内置的同名清单。链路上的契约预检也必须与这份清单保持一致。
+
+链路：打 tag → GitHub Actions 打包发 Release → pi 定时拉取 → `install.sh` 契约校验 + 原子切换 → 失败自动回滚。
+
+
+---
+
+## 八、代理开关（`NAU_USE_PROXY`）
+
+CAS 认证与门户请求默认**完全不走代理**。这个开关存在的唯一原因是：某些环境（公司出口、
+抓包调试）需要让 CAS 的 HTTPS 请求经过本机代理。日常校园网使用必须保持关闭。
+
+### 1. 为什么默认关闭
+
+`requests.Session()` 默认 `trust_env=True`，会自动继承系统代理设置（例如本机常驻的
+`127.0.0.1:7890`）。而 WLAN 判活与登录必须**绑定源 IP**（`source_address`），
+一旦代理监听在另一块网卡上，绑定源地址就会因“源地址与代理出口不在同一网卡”
+直接抛 `WinError 10049`，认证整条链路失败。
+
+关闭时代理会话被强制设置为：
+- `session.trust_env = False`（不读环境变量与系统代理）
+- `session.proxies = {}`（清空代理表）
+
+`nau_core` 里的 `http_get` / `http_post_form` 更是**无条件**挂载 `ProxyHandler({})`——
+门户是内网地址，任何情况下都不该走代理。
+
+### 2. 两个配置位置与优先级
+
+| 位置 | 键名 | 说明 |
+|---|---|---|
+| `.env` | `NAU_USE_PROXY` | 环境变量，**优先级最高** |
+| `config.ini` `[cas]` 段（Windows） | `use_proxy` | 环境变量未设置时生效 |
+| `~/.nau-autologin/config.ini`（Linux） | `use_proxy` | 同上 |
+
+取值：`1` / `true` / `yes` / `on` 视为开启，`0` / `false` / `no` / `off` 视为关闭；
+**非法值一律回落为关闭**，不做推断。环境变量与配置项都缺失时同样按关闭处理。
+
+### 3. 怎么临时开启
+
+```bash
+# 仅本次进程生效（推荐；不污染 .env）
+NAU_USE_PROXY=1 python nau_portal_login.py --force
+
+# 常驻开启（写入凭据文件）
+NAU_USE_PROXY=1   # 追加到 .env
+```
+
+```powershell
+# PowerShell 临时生效
+$env:NAU_USE_PROXY = "1"
+python nau_portal_login.py --force
+```
+
+> 开启后如果日志出现 `WinError 10049` 或绑定源地址失败，说明系统代理与本机网卡不同源，
+> 此时应关闭该开关，或把系统代理改为直连后再试。
