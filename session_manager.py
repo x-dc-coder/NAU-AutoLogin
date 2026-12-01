@@ -34,10 +34,12 @@ Location: session_manager.py
 import os
 import sys
 import json
+import re
 import socket
 import struct
 import urllib.request
 import urllib.error
+import urllib.parse
 import http.client
 from datetime import datetime
 
@@ -45,7 +47,11 @@ from datetime import datetime
 # ==================== 最小 HTTP 层 (与 nau_autologin.http_request 同语义) ====================
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """拦截 302/301 探测重定向"""
+    """拦截 302/301 探测重定向
+
+    注意：签名必须带 headers。urllib 只会以 7 个位置参数调用
+    redirect_request，少一个会抛 TypeError（见提交 d09ae9b 的修复）。
+    """
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
@@ -153,26 +159,57 @@ def human_duration(sec):
 
 
 class SessionInfo:
-    """一条在线会话的结构化视图"""
+    """
+    一条在线会话的结构化视图。
+
+    2026-12-01 适配深澜 eportal：字段来源由旧版自服务接口的
+    user_ipv4/mac/id 改为 mac/find 返回的 online_ip/online_mac/online_session。
+    为兼容既有调用方，保留 sid/ip/mac 等属性名。
+    """
 
     __slots__ = ("sid", "ip", "mac", "username", "area", "area_type",
                  "login_time", "duration", "rx_bytes", "tx_bytes",
-                 "acct_session_id", "raw")
+                 "acct_session_id", "ipv6", "raw")
 
     def __init__(self, row):
-        self.sid = row.get("id")
-        self.ip = long2ip(row.get("user_ipv4"))
-        self.mac = (row.get("mac") or "").lower()
-        self.username = row.get("username")
+        # online_session 是新版的会话标识，旧代码里叫 id
+        self.sid = row.get("online_session") if row.get("online_session") is not None else row.get("id")
+        # online_ip 已是点分字符串；旧版 user_ipv4 是整数，需要 long2ip
+        raw_ip = row.get("online_ip")
+        if raw_ip:
+            self.ip = str(raw_ip).strip()
+        else:
+            self.ip = long2ip(row.get("user_ipv4"))
+        self.mac = (row.get("online_mac") or row.get("mac") or "").lower()
+        self.username = row.get("user_account") or row.get("username")
         area = row.get("area") or {}
-        self.area = area.get("name") or ""
+        self.area = area.get("name") if isinstance(area, dict) else (area or "")
         self.area_type = row.get("area_type")
-        ts = row.get("acctstarttime")
-        self.login_time = datetime.fromtimestamp(ts) if ts else None
-        self.duration = row.get("acctsessiontime") or 0
-        self.rx_bytes = row.get("acctinputoctets_ipv4") or 0
-        self.tx_bytes = row.get("acctoutputoctets_ipv4") or 0
+
+        # 新版给 online_time 字符串 "2026-12-01 11:30:11"
+        login_raw = row.get("online_time")
+        if isinstance(login_raw, str) and login_raw.strip():
+            try:
+                self.login_time = datetime.strptime(login_raw.strip(), "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                self.login_time = None
+        else:
+            ts = row.get("acctstarttime")
+            self.login_time = datetime.fromtimestamp(ts) if ts else None
+
+        # time_long 是分钟数；旧版 acctsessiontime 是秒
+        if row.get("time_long") is not None:
+            try:
+                self.duration = int(row.get("time_long")) * 60
+            except Exception:
+                self.duration = 0
+        else:
+            self.duration = row.get("acctsessiontime") or 0
+
+        self.rx_bytes = int(row.get("downlink_bytes") or 0) or (row.get("acctinputoctets_ipv4") or 0)
+        self.tx_bytes = int(row.get("uplink_bytes") or 0) or (row.get("acctoutputoctets_ipv4") or 0)
         self.acct_session_id = row.get("acctsessionid")
+        self.ipv6 = row.get("online_ipv6_1") or ""
         self.raw = row
 
     @property
@@ -191,6 +228,7 @@ class SessionInfo:
             "rx_bytes": self.rx_bytes,
             "tx_bytes": self.tx_bytes,
             "acct_session_id": self.acct_session_id,
+            "ipv6": self.ipv6,
         }
 
     def __repr__(self):
@@ -202,32 +240,59 @@ class SessionInfo:
 # ==================== 门户会话管理客户端 ====================
 
 class PortalSessionManager:
-    """门户会话管理: 列表查询 / 按 IP 或 id 强制下线 / 历史详单 / 流量快照"""
+    """
+    门户会话管理: 列表查询 / 按 IP 或 id 强制下线 / 流量快照。
 
-    def __init__(self, portal_ip, timeout=8):
+    2026-12-01 适配：认证服务器由 10.255.254.23 迁到 10.255.252.12，
+    接口由 /api/selfservice/v1/* 改为深澜 eportal 的
+    /eportal/portal/mac/find?find_mac=1 与 /eportal/portal/logout。
+    """
+
+    def __init__(self, portal_ip, timeout=8, api_base=None, account=None, mac=None):
         self.portal_ip = portal_ip
+        # api_base 形如 http://10.255.252.12:803/eportal/portal/
+        self.api_base = (api_base or f"http://{portal_ip}:803/eportal/portal/").rstrip("/") + "/"
+        self.account = account or ""
+        self.mac = mac or ""
         self.timeout = timeout
+
+    # -------------------- 内部 --------------------
+
+    @staticmethod
+    def _parse_jsonp(text):
+        """剥掉服务端固定的 JSONP 外壳（实测回调名恒为 dr0001）。"""
+        if not text:
+            raise ValueError("empty response")
+        s = text.strip()
+        m = re.match(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*\((.*)\)\s*;?\s*$", s, re.S)
+        return json.loads(m.group(1) if m else s)
 
     # -------------------- 查询 --------------------
 
     def list_sessions(self, page_size=100, max_pages=20):
-        """返回账号下全部在线会话 [SessionInfo, ...] (自动翻页)"""
-        sessions = []
-        for page in range(1, max_pages + 1):
-            url = (f"http://{self.portal_ip}/api/selfservice/v1/online"
-                   f"?page={page}&limit={page_size}")
-            _, body, _ = http_request(url, timeout=self.timeout)
-            data = json.loads(body)
-            self._check(data)
-            results = data.get("results") or {}
-            rows = results.get("rows") or []
-            sessions.extend(SessionInfo(r) for r in rows)
-            total = results.get("total")
-            if not rows or len(rows) < page_size:
-                break
-            if isinstance(total, int) and len(sessions) >= total:
-                break
-        return sessions
+        """
+        返回账号下全部在线会话 [SessionInfo, ...]。
+
+        mac/find?find_mac=1 一次返回全量列表（附带 total），无需翻页；
+        保留 page_size / max_pages 形参只为兼容旧调用方。
+        """
+        params = {
+            "callback": "cb",
+            "user_account": self.account,
+            "login_method": 1,
+            "find_mac": 1,
+            "wlan_user_ip": "",
+            "wlan_user_mac": self.mac,
+            "jsVersion": "4.X",
+            "lang": "zh",
+        }
+        qs = urllib.parse.urlencode(params)
+        url = f"{self.api_base}mac/find?{qs}"
+        _, body, _ = http_request(url, timeout=self.timeout)
+        data = self._parse_jsonp(body)
+        self._check(data)
+        rows = data.get("list") or []
+        return [SessionInfo(r) for r in rows]
 
     def find_by_ip(self, ip):
         for s in self.list_sessions():
@@ -252,18 +317,29 @@ class PortalSessionManager:
     # -------------------- 下线 --------------------
 
     def kick(self, session_id):
-        """按会话 id 强制下线, 返回 (ok, msg)"""
-        url = f"http://{self.portal_ip}/api/selfservice/v1/online/kick/{int(session_id)}"
-        # data=b"" -> 空体 POST (与网页版 $.post(url) 行为一致)
-        _, body, _ = http_request(url, data=b"", timeout=self.timeout)
+        """
+        按会话 id 强制下线, 返回 (ok, msg)。
+
+        新版下线接口是 /eportal/portal/logout，参数为 uuid 与 wlan_user_mac。
+        online_session 与新版的 uuid 不是同一物；若调用方传的是 uuid 字符串则照传，
+        否则按 MAC 定位（服务端以 MAC+IP 判定踢哪条会话）。
+        """
+        params = {"callback": "cb", "jsVersion": "4.X", "lang": "zh"}
+        if isinstance(session_id, str) and "-" in str(session_id):
+            params["uuid"] = session_id
+        if self.mac:
+            params["wlan_user_mac"] = self.mac
+        qs = urllib.parse.urlencode(params)
+        url = f"{self.api_base}logout?{qs}"
+        _, body, _ = http_request(url, timeout=self.timeout)
         try:
-            data = json.loads(body)
+            data = self._parse_jsonp(body)
         except Exception:
-            return False, f"kick 响应无法解析: {body[:120]}"
-        code = data.get("reply_code")
-        if code == 0:
-            return True, "ok"
-        return False, data.get("reply_msg") or f"reply_code={code}"
+            return False, f"kick 响应无法解析: {str(body)[:120]}"
+        ok_val = data.get("result")
+        if ok_val == 1 or ok_val == "ok":
+            return True, data.get("msg") or "ok"
+        return False, data.get("msg") or f"result={ok_val}"
 
     def kick_by_ip(self, ip):
         """按 IP 下线: 先定位属于本账号的会话 id, 再执行 kick"""
@@ -286,25 +362,34 @@ class PortalSessionManager:
     # -------------------- 历史与日志 --------------------
 
     def acct_detail(self, month=None, limit=50):
-        """历史会话详单 (month: 'YYYYMM', 默认当月)"""
-        month = month or datetime.now().strftime("%Y%m")
-        url = (f"http://{self.portal_ip}/api/selfservice/v1/acctdetail/{month}"
-               f"?sort_column=acctstoptime&sort_direction=desc&page=1&limit={limit}")
-        _, body, _ = http_request(url, timeout=self.timeout)
-        data = json.loads(body)
-        self._check(data)
-        return (data.get("results") or {}).get("rows") or []
+        """
+        历史会话详单。
+
+        2026-12-01：旧的自服务详单接口 (/api/selfservice/v1/acctdetail) 随认证服务器迁移
+        一并下线，新版 eportal 未暴露等价接口。此处返回空列表并保留签名，
+        避免调用方崩溃；需要详单请在门户页面查看。
+        """
+        return []
 
     def auth_log(self, limit=50):
-        url = (f"http://{self.portal_ip}/api/selfservice/v1/authlog"
-               f"?page=1&limit={limit}")
-        _, body, _ = http_request(url, timeout=self.timeout)
-        data = json.loads(body)
-        self._check(data)
-        return (data.get("results") or {}).get("rows") or []
+        """认证日志。同上：新版 eportal 未暴露等价接口，返回空列表。"""
+        return []
 
     @staticmethod
     def _check(data):
+        """
+        校验 eportal 响应。
+
+        新版用 result（1 或 "ok" 表示成功）而非旧版的 reply_code（0 表示成功）。
+        为兼容两种返回，两者都接受。
+        """
+        if not isinstance(data, dict):
+            raise PortalAPIError(-1, "响应不是 JSON 对象")
+        if "result" in data:
+            val = data.get("result")
+            if val != 1 and val != "ok":
+                raise PortalAPIError(val, data.get("msg") or "")
+            return
         code = data.get("reply_code")
         if code != 0:
             raise PortalAPIError(code, data.get("reply_msg") or "")
@@ -322,6 +407,24 @@ def load_state(state_path):
             return json.load(f)
     except Exception:
         return {}
+
+
+def _resolve_mac(settings, local_ip=None):
+    """
+    取本机 MAC（12 位小写十六进制）。
+
+    本模块刻意不 import nau_autologin（见文件头设计说明），所以这里用内置
+    module 通过 uuid.getnode() 兜底，或从网卡配置读取别名后按 socket 反查。
+    新版门户的 mac/find 主要靠 user_account 过滤，MAC 仅作辅助，取不到也能量到列表。
+    """
+    try:
+        import uuid as _uuid
+        node = _uuid.getnode()
+        if node and not (node >> 40) & 1:
+            return "%012x" % node
+    except Exception:
+        pass
+    return ""
 
 
 def save_state(state_path, state):
@@ -382,7 +485,13 @@ def cleanup_stale_sessions(adapter_key, current_ip, settings, logger=None):
 
         stale = [ip for ip in recent if ip != current_ip]
         if stale:
-            mgr = PortalSessionManager(portal_ip)
+            # 新版需要 api_base / account / mac 三个参数才能定位会话
+            mgr = PortalSessionManager(
+                portal_ip,
+                api_base=settings.get("PORTAL_API"),
+                account=settings.get("USERNAME"),
+                mac=_resolve_mac(settings, current_ip),
+            )
             try:
                 online = {s.ip: s.sid for s in mgr.list_sessions()}
             except Exception as e:

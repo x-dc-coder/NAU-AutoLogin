@@ -29,11 +29,14 @@ import sys
 import os
 import time
 import json
+import base64
 import subprocess
 import socket
 import struct
 import urllib.request
 import urllib.error
+import urllib.parse
+import uuid
 import http.client
 import logging
 import logging.handlers
@@ -142,7 +145,11 @@ def load_settings():
         # 认证凭据 (优先从环境变量读取)
         "USERNAME": os.environ.get("NAU_USERNAME", "").strip(),
         "PASSWORD": os.environ.get("NAU_PASSWORD", "").strip(),
-        "PORTAL_IP": os.environ.get("NAU_PORTAL_IP", "10.255.254.23").strip(),
+        "PORTAL_IP": os.environ.get("NAU_PORTAL_IP", "10.255.252.12").strip(),
+        # 深澜 eportal API 基址（2026-12-01 实测：门户从 10.255.254.23 迁到 10.255.252.12:803）
+        "PORTAL_API": os.environ.get("NAU_PORTAL_API", "http://10.255.252.12:803/eportal/portal/").strip(),
+        # 认证服务器（AC）IP，出现在 a79.htm 的 wlanacip 参数里
+        "WLAN_AC_IP": os.environ.get("NAU_WLAN_AC_IP", "10.255.255.22").strip(),
         "DOMAIN": os.environ.get("NAU_DOMAIN", "default").strip(),
         "DETECT_URL": os.environ.get("NAU_DETECT_URL", "http://connect.rom.miui.com/generate_204").strip(),
         
@@ -366,10 +373,22 @@ def get_all_adapters():
                     gws.append(gw_str)
             g = g.contents.Next
             
+        # 物理地址：PhysicalAddressLength 有效时取前 N 字节。
+        # 注意 wintypes.BYTE 是有符号的，直接用会读出负数（实测得到 "-18-64..."），
+        # 必须与 0xFF 按位与转成无符号。
+        mac_hex = ""
+        try:
+            pal = int(addr.PhysicalAddressLength)
+            if 0 < pal <= 8:
+                mac_hex = "".join("%02x" % (addr.PhysicalAddress[b] & 0xFF) for b in range(pal))
+        except Exception:
+            mac_hex = ""
+
         adapters[name] = {
             "state": "connected" if oper_status == 1 else "disconnected",
             "ip": ips[0] if ips else None,
             "all_ips": ips,
+            "mac": mac_hex,
             "gateway": gws[0] if gws else None
         }
         p = addr.Next
@@ -679,72 +698,296 @@ SESSION_ACTIVE = 1
 NO_SESSION = 0
 QUERY_ERROR = -1
 
-def check_portal_online(portal_ip, local_ip, bind_source=False):
-    """三态检查 local_ip 是否在门户在线"""
-    url = f"http://{portal_ip}/api/portal/v1/getinfo"
-    src = local_ip if bind_source else None
+# 守护进程启动时注入，供 check_portal_online 内部取用
+_RUNTIME_SETTINGS = {}
+
+def http_get(url, params=None, source_ip=None, timeout=8):
+    """
+    GET 请求，params 拼到 query string。
+    深澜 eportal 全部接口都是 JSONP + GET，必须走这个而不是 http_request 的 POST 分支。
+    """
+    if params:
+        qs = urllib.parse.urlencode(params, doseq=True)
+        url = url + ("&" if "?" in url else "?") + qs
+    return http_request(url, source_ip=source_ip, timeout=timeout)
+
+
+def _parse_jsonp(text):
+    """
+    剥掉 JSONP 外壳并解析 JSON。
+    深澜 eportal 的回调名由服务端决定（实测固定返回 dr0001），
+    不能用自己传入的 callback 名去匹配，否则永远解析失败。
+    """
+    if not text:
+        raise ValueError("empty response")
+    stripped = text.strip()
+    m = re.match(r'^\s*[A-Za-z_][A-Za-z0-9_]*\s*\((.*)\)\s*;?\s*$', stripped, re.S)
+    payload = m.group(1) if m else stripped
+    return json.loads(payload)
+
+
+def _portal_api_base(settings):
+    return settings.get("PORTAL_API", "http://10.255.252.12:803/eportal/portal/").rstrip('/') + '/'
+
+
+def get_local_mac(adapter_name=None):
+    """
+    读取指定网卡的 MAC（12 位小写十六进制，无分隔符）。
+
+    不能用 uuid.getnode()：它只返回一块网卡，双网卡机器上会取错那一块
+    （实测本机取到的是 WLAN 的 c85ea97c0d13，而有线是 e89c257b390e）。
+    这里直接按 FriendlyName 从 GetAdaptersAddresses 精确取。
+
+    adapter_name 为空时退回 uuid.getnode()，仅作兜底。
+    """
+    if adapter_name:
+        try:
+            adapters = get_all_adapters()
+            info = adapters.get(adapter_name)
+            if info and info.get("mac"):
+                return info["mac"]
+        except Exception:
+            pass
+
+    cached = getattr(get_local_mac, "_fallback", None)
+    if cached is not None:
+        return cached
     try:
-        status, body, _ = http_request(url, source_ip=src, timeout=6)
-        data = json.loads(body)
-        rows = ((data.get("results") or {}).get("rows") or [])
-        for row in rows:
-            user_ip = int_to_ipv4(row.get("user_ipv4"))
-            if user_ip and user_ip == local_ip:
-                return SESSION_ACTIVE, row, f"session active for {local_ip} (user={row.get('username')})"
-        return NO_SESSION, None, f"no active session for {local_ip} in portal getinfo"
-    except Exception as e:
-        if bind_source:
-            # 尝试不绑定源 IP 进行回退探测
+        node = uuid.getnode()
+        if node and not (node >> 40) & 1:
+            mac = "%012x" % node
+            get_local_mac._fallback = mac
+            return mac
+    except Exception:
+        pass
+    get_local_mac._fallback = ""
+    return ""
+
+
+def _mac_for_ip(settings, local_ip):
+    """
+    按本机 IP 反查所属网卡的 MAC，保证 mac/find 用对网卡。
+    双网卡机器上按 uuid.getnode() 或固定别名取都会拿错。
+    """
+    try:
+        for name, info in get_all_adapters().items():
+            if local_ip in (info.get("all_ips") or []) and info.get("mac"):
+                return info["mac"]
+    except Exception:
+        pass
+    # 退回配置里的网卡名
+    for key in ("ETH_NAME", "WLAN_NAME"):
+        alias = settings.get(key)
+        if alias:
             try:
-                status, body, _ = http_request(url, source_ip=None, timeout=6)
-                data = json.loads(body)
-                rows = ((data.get("results") or {}).get("rows") or [])
-                for row in rows:
-                    user_ip = int_to_ipv4(row.get("user_ipv4"))
-                    if user_ip and user_ip == local_ip:
-                        return SESSION_ACTIVE, row, f"session active for {local_ip} (user={row.get('username')})"
-                return NO_SESSION, None, f"no active session for {local_ip} in portal getinfo"
+                info = get_all_adapters().get(alias)
+                if info and info.get("mac"):
+                    return info["mac"]
             except Exception:
                 pass
-        return QUERY_ERROR, None, f"portal query failed: {e}"
+    return get_local_mac()
+
+
+def get_online_sessions(settings, local_ip, bind_source=False):
+    """
+    查询账号当前所有在线会话。
+    返回 (ok, sessions, reason)。sessions 每项含 online_ip / online_mac /
+    online_ipv6_1 / online_session / time_long。
+
+    2026-12-01 逆向后确认：深澜 eportal 用 mac/find?find_mac=1 返回**账号下全量**
+    在线列表，取代了旧版 10.255.254.23 的 /api/portal/v1/getinfo。
+
+    注意：本函数返回的是账号下所有设备，含同账号的手机/笔记本等。
+    判断"本机是否在线"应优先用 get_online_session_exact()（online_list），
+    它由服务端按来源 IP 反查，只含本机。
+    """
+    api = _portal_api_base(settings)
+    src = local_ip if bind_source else None
+    query = {
+        "callback": "cb",
+        "user_account": settings.get("USERNAME", ""),
+        "login_method": 1,
+        "find_mac": 1,
+        "wlan_user_ip": local_ip,
+        "wlan_user_mac": _mac_for_ip(settings, local_ip),
+        "jsVersion": "4.X",
+        "lang": "zh",
+    }
+    try:
+        status, body, _ = http_get(api + "mac/find", params=query, source_ip=src, timeout=8)
+        data = _parse_jsonp(body)
+        if not isinstance(data, dict):
+            return False, [], "mac/find 返回非 JSON 对象"
+        if data.get("result") != 1:
+            return False, [], "mac/find result=%s msg=%s" % (data.get("result"), data.get("msg"))
+        return True, (data.get("list") or []), "ok (total=%s)" % data.get("total")
+    except Exception as e:
+        return False, [], "mac/find 请求失败: %s" % e
+
+
+def get_online_session_exact(settings, local_ip, bind_source=False):
+    """
+    用 online_list 查询**本机精确**的在线会话。
+
+    2026-12-01 逆向自门户 a41.js 的 checkStatus()：当 check_online_method == 1 时，
+    门户本身就用这个接口判在线，因此它是最权威的判据。
+
+    与 mac/find 的关键差异：
+      - online_list 服务端按请求来源 IP 反查，只返回本机（实测 total=1）
+      - mac/find 按 user_account 过滤，会带上同账号其他设备（实测 total=2）
+    掉线检测必须用前者，否则同账号有其他设备在线时会误判本机仍在线。
+
+    参数按门户原文传：大写 MAC + base64 的 ip/ipv6/acip。
+    实测这些参数其实不影响结果（服务端按来源 IP 反查），
+    保持一致只为不依赖服务端的宽松实现。
+
+    返回 (ok, session_dict_or_None, reason)。
+    """
+    api = _portal_api_base(settings)
+    src = local_ip if bind_source else None
+    mac = _mac_for_ip(settings, local_ip)
+
+    def b64(s):
+        return base64.b64encode((s or "").encode("utf-8")).decode()
+
+    query = {
+        "callback": "cb",
+        "user_account": "",
+        "user_password": "",
+        "wlan_user_mac": (mac or "").upper(),
+        "wlan_user_ip": b64(local_ip),
+        "wlan_user_ipv6": b64(settings.get("_LOCAL_IPV6", "")),
+        "jsVersion": "4.X",
+        "uuid": "00000000-0000-0000-0000-000000000000",
+        "login_method": 1,
+        "wlan_ac_ip": b64(settings.get("WLAN_AC_IP", "")),
+    }
+    try:
+        status, body, _ = http_get(api + "online_list", params=query,
+                                   source_ip=src, timeout=8)
+        data = _parse_jsonp(body)
+        if not isinstance(data, dict):
+            return False, None, "online_list 返回非 JSON 对象"
+        if data.get("result") != 1:
+            return False, None, "online_list result=%s msg=%s" % (
+                data.get("result"), data.get("msg"))
+        rows = data.get("list") or []
+        for row in rows:
+            if str(row.get("online_ip", "")).strip() == local_ip:
+                return True, row, "exact online session=%s" % row.get("online_session")
+        return True, None, "online_list total=%s，不含 %s" % (data.get("total"), local_ip)
+    except Exception as e:
+        return False, None, "online_list 请求失败: %s" % e
+
+
+def check_portal_online(portal_ip, local_ip, bind_source=False, settings=None):
+    """
+    三态检查 local_ip 是否在门户在线。
+
+    返回语义保持不变（SESSION_ACTIVE / NO_SESSION / QUERY_ERROR）。
+
+    判定顺序（2026-12-01 优化）：
+      1. online_list —— 服务端按来源 IP 反查，只含本机，最准
+      2. mac/find    —— 按账号查全部设备，需自行按 IP 过滤，作兜底
+    """
+    global _RUNTIME_SETTINGS
+    if settings is None:
+        settings = _RUNTIME_SETTINGS
+    if not settings:
+        return QUERY_ERROR, None, "settings 未初始化"
+
+    # 1) 首选精确接口
+    ok, row, reason = get_online_session_exact(settings, local_ip, bind_source=bind_source)
+    if ok:
+        if row is not None:
+            return SESSION_ACTIVE, row, reason
+        return NO_SESSION, None, reason
+    # 精确接口不可用时记下原因，继续走账号级兜底
+    exact_reason = reason
+
+    # 2) 兜底：账号级列表 + 自行按 IP 过滤
+    ok2, sessions, reason2 = get_online_sessions(settings, local_ip, bind_source=bind_source)
+    if not ok2:
+        return QUERY_ERROR, None, "%s；兜底也失败: %s" % (exact_reason, reason2)
+
+    for row in sessions:
+        if str(row.get("online_ip", "")).strip() == local_ip:
+            return SESSION_ACTIVE, row, "session active for %s (session=%s)" % (
+                local_ip, row.get("online_session"))
+    return NO_SESSION, None, "no active session for %s in mac/find (total=%d)" % (local_ip, len(sessions))
+
 
 def portal_login(portal_ip, local_ip, settings, bind_source=False):
-    """向校园网门户发送登录认证请求"""
-    url = f"http://{portal_ip}/api/portal/v1/login"
-    payload = {
-        "domain": settings.get("DOMAIN", "default"),
-        "username": settings.get("USERNAME", ""),
-        "password": settings.get("PASSWORD", "")
-    }
-    if not payload["username"] or not payload["password"]:
+    """
+    向校园网门户发送登录认证请求。
+
+    2026-12-01 实测：门户已切到 CAS 统一身份认证 + OAuth2，
+    旧版的「POST 账号密码到 /api/portal/v1/login」已不存在。
+    现在走两种方式：
+      1) 优先调用 nau_portal_login.py（纯 HTTP 复刻 CAS，含验证码 OCR）
+      2) 直连 eportal 的 login 接口作为兜底尝试
+
+    成功后 eportal 会返回 2.htm 并将 IP 认证放行；
+    注意「从Radius获取错误代码失败」是 eportal 侧的二次操作提示，
+    实测不影响认证结果（外网探针 204），故以在线校验为准。
+    """
+    account = settings.get("USERNAME", "")
+    password = settings.get("PASSWORD", "")
+    if not account or not password:
         return False, "login aborted: NAU_USERNAME or NAU_PASSWORD not configured"
-        
+
+    # --- 方式 1：调用 CAS OAuth 自动登录脚本 ---
+    helper = os.path.join(get_script_dir(), "nau_portal_login.py")
+    if not os.path.exists(helper):
+        helper = os.path.join(get_default_user_dir(), "nau_portal_login.py")
+    if os.path.exists(helper):
+        try:
+            py = sys.executable or "python"
+            # pythonw 下 sys.executable 是 pythonw，改用同名 python
+            if py.lower().endswith("pythonw.exe"):
+                cand = os.path.join(os.path.dirname(py), "python.exe")
+                if os.path.exists(cand):
+                    py = cand
+            proc = subprocess.run(
+                [py, helper, "--force", "--quiet"],
+                capture_output=True, text=True, timeout=240,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            if proc.returncode == 0:
+                return True, "CAS OAuth 登录成功: %s" % (out.splitlines()[-1] if out else "ok")
+            return False, "CAS OAuth 登录失败(rc=%d): %s" % (proc.returncode, out[-300:])
+        except subprocess.TimeoutExpired:
+            return False, "CAS OAuth 登录超时(240s)"
+        except Exception as e:
+            return False, "CAS OAuth 调用异常: %s" % e
+
+    # --- 方式 2：兜底，直连 eportal login 接口 ---
+    api = _portal_api_base(settings)
     src = local_ip if bind_source else None
+    query = {
+        "callback": "cb",
+        "login_method": 0,
+        "user_account": account,
+        "user_password": password,
+        "wlan_user_ip": local_ip,
+        "wlan_user_mac": _mac_for_ip(settings, local_ip),
+        "jsVersion": "4.X",
+        "lang": "zh",
+    }
     try:
-        status, body, _ = http_request(url, source_ip=src, data=payload, timeout=8)
-        resp = json.loads(body)
-        rc = resp.get("reply_code")
-        msg = resp.get("reply_msg") or ""
-        if rc == 0:
-            user = (resp.get("results") or {}).get("username") or settings.get("USERNAME")
-            return True, f"login success (reply_code=0, user={user})"
-        else:
-            return False, f"login rejected (reply_code={rc}, msg={msg})"
+        status, body, _ = http_get(api + "login", params=query, source_ip=src, timeout=8)
+        resp = _parse_jsonp(body) or {}
+        rc = resp.get("result")
+        msg = resp.get("msg") or ""
+        if rc == 1 or rc == "ok":
+            return True, "login success (result=%s, msg=%s)" % (rc, msg)
+        return False, ("login rejected (result=%s, msg=%s)。"
+                       "门户为 CAS 统一身份认证，脚本直登被拒时请在浏览器访问 "
+                       "http://%s/3.htm 完成一次认证。" % (rc, msg, portal_ip))
     except Exception as e:
-        if bind_source:
-            try:
-                status, body, _ = http_request(url, source_ip=None, data=payload, timeout=8)
-                resp = json.loads(body)
-                rc = resp.get("reply_code")
-                msg = resp.get("reply_msg") or ""
-                if rc == 0:
-                    user = (resp.get("results") or {}).get("username") or settings.get("USERNAME")
-                    return True, f"login success (reply_code=0, user={user})"
-                else:
-                    return False, f"login rejected (reply_code={rc}, msg={msg})"
-            except Exception:
-                pass
-        return False, f"login request error: {e}"
+        return False, "login request error: %s" % e
+
 
 def check_external_probe(probe_url, source_ip=None, timeout=8):
     """通过 204 探针检测外网真实连通性 (带重定向拦截)"""
@@ -752,7 +995,7 @@ def check_external_probe(probe_url, source_ip=None, timeout=8):
         status, body, final_url = http_request(probe_url, source_ip=source_ip, timeout=timeout, allow_redirects=False)
         if status == 204:
             return True, "external probe 204 OK"
-        if status == 200 and ("10.255.254.23" not in body and "portal" not in body.lower()):
+        if status == 200 and ("10.255.252.12" not in body and "10.255.254.23" not in body and "portal" not in body.lower()):
             return True, "external probe 200 OK"
         return False, f"captive portal or redirect detected (status={status})"
     except Exception as e:
@@ -776,7 +1019,9 @@ def session_cleanup(adapter_key, ip, settings):
 
 def run_daemon():
     """主调度循环"""
+    global _RUNTIME_SETTINGS
     settings = load_settings()
+    _RUNTIME_SETTINGS = settings
     init_logging(settings["LOG_PATH"], settings["LOG_MAX_BYTES"], settings["LOG_BACKUP_COUNT"])
     
     if not acquire_single_instance_mutex():
@@ -786,7 +1031,8 @@ def run_daemon():
     log("INFO", "========================================================")
     log("INFO", "NAU-AutoLogin Daemon started (Windows Desktop)")
     log("INFO", f"Config: ETH={settings['ETH_NAME']}, WLAN={settings['WLAN_NAME']}, Profile={settings['WLAN_PROFILE']}")
-    log("INFO", f"Portal IP={settings['PORTAL_IP']}, User={settings['USERNAME']}")
+    log("INFO", f"Portal IP={settings['PORTAL_IP']}, API={settings['PORTAL_API']}, User={settings['USERNAME']}")
+    log("INFO", f"Local MAC={get_local_mac() or '(unknown)'}")
     log("INFO", f"AP Optimize Enabled={settings['ENABLE_AP_OPTIMIZE']} (weak_threshold={settings['WEAK_SIGNAL_THRESHOLD']}%, hysteresis={settings['HYSTERESIS_MARGIN']}%)")
     log("INFO", "========================================================")
     
@@ -897,7 +1143,17 @@ def run_daemon():
 
                 # 若未连接目标校园网，执行连接
                 if not wlan_detail["connected"] or curr_ssid != wlan_profile:
-                    reason_msg = "Wired is down" if settings.get("ETH_NAME") else "WLAN is not connected"
+                    # 2026-12-01 修复：原逻辑只要有线不健康就打 "Wired is down"，
+                    # 但此处进入条件是「WLAN 未连 i-NAU」，与有线是否真断无关，
+                    # 会误导排查方向。改为按实际状态区分。
+                    if eth_info["state"] != "connected" or not eth_info.get("ip"):
+                        reason_msg = "有线链路确实断开"
+                    elif not wired_is_healthy:
+                        reason_msg = f"有线在线但门户校验未通过 (ip={eth_info.get('ip')})"
+                    elif not wlan_detail["connected"]:
+                        reason_msg = "WLAN 未连接（有线正常，此为无线补位）"
+                    else:
+                        reason_msg = f"WLAN 当前连的是 '{curr_ssid}'，非目标 '{wlan_profile}'"
                     log("WARN", f"{reason_msg}. Connecting to wireless profile '{wlan_profile}'...")
                     connect_wlan(wlan_profile)
                     for _ in range(5):
