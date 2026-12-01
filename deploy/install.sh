@@ -12,6 +12,12 @@
 #   /opt/nau-autologin/current -> releases/<ver>   原子软链, 失败自动回滚
 #   ~/.nau-autologin/{config.ini,.env}             配置与凭据 (跨版本保留, 不覆盖)
 #
+# 模块契约: 必需模块清单以 deploy.yml 的 required_paths 为准, 缺失即中止安装;
+#           deploy.yml 缺失时回退到本脚本内置清单 (两者必须同步维护)。
+# 依赖策略: 保活守护 (linux/nau_keepalive.py + nau_core.py) 为纯标准库实现;
+#           仅 CAS 自动登录 (nau_auth.py) 需要 requirements.txt 里的第三方库,
+#           因此 venv/依赖安装失败只告警, 绝不中止安装。
+#
 # 幂等性: 重复执行安全; 配置/凭据/单元只在缺失时写入; 升级仅切换软链。
 # ========================================================
 set -euo pipefail
@@ -20,9 +26,34 @@ SERVICE_NAME="nau-autologin"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="${APP_DIR:-/opt/nau-autologin}"
 
+# deploy.yml 解析失败时的内置兜底清单 (必须与 deploy.yml 的 required_paths 保持一致)
+BUILTIN_REQUIRED_PATHS=(
+  session_manager.py
+  nau_core.py
+  nau_auth.py
+  linux/nau_keepalive.py
+  linux/config.ini.example
+  .env.example
+)
+
 log()  { echo "[install] $*"; }
 warn() { echo "[install][WARN] $*" >&2; }
 die()  { echo "[install][ERROR] $*" >&2; exit 1; }
+
+# 从 deploy.yml 读取 required_paths (单行 [a, b, c] 形式), 每行输出一个路径
+read_required_paths_from_deploy_yml() {
+  local yml="$1" line
+  [ -f "$yml" ] || return 1
+  line="$(grep -E '^[[:space:]]*required_paths[[:space:]]*:' "$yml" | head -n 1 || true)"
+  [ -n "$line" ] || return 1
+  printf '%s\n' "$line" \
+    | sed 's/#.*$//' \
+    | tr -d '[]"' \
+    | cut -d: -f2- \
+    | tr ',' '\n' \
+    | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+    | sed '/^$/d'
+}
 
 # ---------- 参数解析 ----------
 SRC=""
@@ -89,25 +120,56 @@ else
     --exclude=.venv --exclude=.env --exclude='*.log' --exclude='*.tar.gz' .) \
     | tar -xf - -C "$STAGE"
 fi
-[ -f "$STAGE/session_manager.py" ]     || { rm -rf "$STAGE"; die "包内容缺少 session_manager.py"; }
-[ -f "$STAGE/linux/nau_keepalive.py" ] || { rm -rf "$STAGE"; die "包内容缺少 linux/nau_keepalive.py"; }
-[ -f "$STAGE/linux/config.ini.example" ] || { rm -rf "$STAGE"; die "包内容缺少 linux/config.ini.example"; }
+
+# ---------- 1.1 模块完整性校验 (契约来源: deploy.yml 的 required_paths) ----------
+REQUIRED_PATHS=()
+while IFS= read -r req; do
+  REQUIRED_PATHS+=("$req")
+done < <(read_required_paths_from_deploy_yml "$STAGE/deploy.yml" || true)
+if [ "${#REQUIRED_PATHS[@]}" -eq 0 ]; then
+  warn "未能从 deploy.yml 解析 required_paths, 回退到脚本内置清单"
+  REQUIRED_PATHS=("${BUILTIN_REQUIRED_PATHS[@]}")
+fi
+
+MISSING_PATHS=()
+for req in "${REQUIRED_PATHS[@]}"; do
+  if [ ! -f "$STAGE/$req" ]; then
+    MISSING_PATHS+=("$req")
+  fi
+done
+if [ "${#MISSING_PATHS[@]}" -gt 0 ]; then
+  rm -rf "$STAGE"
+  die "包内容缺少必需模块: ${MISSING_PATHS[*]} (清单来自 deploy.yml: required_paths)"
+fi
+log "模块完整性校验通过 (${#REQUIRED_PATHS[@]} 项必需模块全部就位)"
 
 REL="$APP_DIR/releases/$VER"
 rm -rf "$REL"          # 同版本重装 = 覆盖 (正在运行的旧实例靠已打开的文件句柄存活到 restart)
 mv "$STAGE" "$REL"
 chown -R "$APP_USER:$APP_GROUP" "$APP_DIR"
 
-# ---------- 2. venv (纯标准库时跳过) ----------
+# ---------- 2. venv (可选; 失败只告警, 不阻断保活) ----------
+# 保活守护与 nau_core 均为纯标准库实现, 仅 CAS 自动登录 (nau_auth) 需要第三方库,
+# 因此 venv 创建或依赖安装失败时降级为系统 python3 继续安装, 只提示 CAS 登录不可用。
 PY="$(command -v python3)"
 if [ -f "$REL/requirements.txt" ]; then
-  log "检测到 requirements.txt, 创建 venv 并安装依赖 (需 python3-venv)"
-  python3 -m venv "$REL/.venv"
-  "$REL/.venv/bin/pip" install --upgrade pip >/dev/null
-  "$REL/.venv/bin/pip" install -r "$REL/requirements.txt"
-  PY="$REL/.venv/bin/python3"
+  log "检测到 requirements.txt, 尝试创建 venv 并安装 CAS 登录依赖 (需 python3-venv)"
+  if python3 -m venv "$REL/.venv" >/dev/null 2>&1; then
+    if "$REL/.venv/bin/pip" install --upgrade pip >/dev/null 2>&1 \
+       && "$REL/.venv/bin/pip" install -r "$REL/requirements.txt"; then
+      PY="$REL/.venv/bin/python3"
+      log "依赖安装完成, 使用 venv 解释器: $PY"
+    else
+      warn "依赖安装失败, 已丢弃 venv 并改用系统 python3"
+      warn "保活/判活为纯标准库实现不受影响; 仅 CAS 自动登录不可用, 如需启用请补装 python3-venv 后重跑本脚本"
+      rm -rf "$REL/.venv"
+    fi
+  else
+    warn "venv 创建失败 (常见原因: 缺少 python3-venv), 改用系统 python3"
+    warn "保活/判活为纯标准库实现不受影响; 仅 CAS 自动登录需要第三方依赖"
+  fi
 else
-  log "纯标准库实现, 跳过 venv (仅当出现第三方依赖时才需要 python3-venv)"
+  log "无 requirements.txt, 跳过 venv (保活守护为纯标准库实现)"
 fi
 
 # ---------- 3. 原子切换 current 软链 ----------

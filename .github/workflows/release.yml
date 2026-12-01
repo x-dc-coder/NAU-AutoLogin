@@ -18,8 +18,14 @@ jobs:
           TAR="nau-autologin-${VER}-linux.tar.gz"
           # deploy.yml 必须随包发布：契约预检要求包内存在 deploy.yml，
           # 且 pi 侧 apply-update.sh 靠它做 contract-check（缺省会跳过校验）。
+          # 注意：这里的路径清单必须覆盖 deploy.yml 的 contract.required_paths，
+          # 否则包能在 CI 打包成功，却在树莓派上被 install.sh 的模块校验拦下。
+          # 运行期模块：nau_core.py（门户/判活核心）、nau_auth.py（CAS 认证）是
+          # 守护的硬依赖，nau_portal_login.py 提供同能力的 CLI 入口，均在清单内。
           git archive --format=tar.gz -o "$TAR" "$VER" \
-            -- session_manager.py sessions.py linux deploy deploy.yml .env.example README.md
+            -- session_manager.py sessions.py nau_core.py nau_auth.py \
+               nau_portal_login.py diagnose.py \
+               linux deploy deploy.yml .env.example README.md requirements.txt
           tar -tzf "$TAR" | head -20
           echo "TAR_NAME=$TAR" >> "$GITHUB_ENV"
 
@@ -30,7 +36,23 @@ jobs:
           tar = os.environ["TAR_NAME"]
           assert re.match(r"^v\d+\.\d+\.\d+$", os.environ.get("GITHUB_REF_NAME", "")), "tag 必须是 vX.Y.Z"
           assert os.path.exists("deploy.yml"), "缺少 deploy.yml"
-          need = ["session_manager.py", "linux/nau_keepalive.py", "linux/config.ini.example", ".env.example", "deploy.yml"]
+          # 必须与 deploy.yml 的 contract.required_paths 保持同步；
+          # 少了 nau_core.py / nau_auth.py 会让 CI 全绿而安装必挂（历史缺陷 D1）。
+          need = ["session_manager.py", "nau_core.py", "nau_auth.py",
+                  "linux/nau_keepalive.py", "linux/config.ini.example",
+                  ".env.example", "deploy.yml"]
+          # 交叉校验：把 deploy.yml 里声明的 required_paths 也读出来一起比对，
+          # 防止两处清单各自漂移。
+          try:
+              import yaml as _yaml
+              with open("deploy.yml", encoding="utf-8") as fh:
+                  contract = (_yaml.safe_load(fh) or {}).get("contract", {})
+              for extra in contract.get("required_paths") or []:
+                  if extra not in need:
+                      need.append(extra)
+          except Exception:
+              # 没有 pyyaml 时退回硬编码清单（上面的 need 已覆盖必需项）
+              pass
           with tarfile.open(tar) as t:
               names = t.getnames()
           missing = [f for f in need if not any(n == f or n.endswith("/" + f) for n in names)]
