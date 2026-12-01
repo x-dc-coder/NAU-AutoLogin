@@ -1,0 +1,34 @@
+# NAU-AutoLogin 依赖
+#
+# 重要：主程序不依赖任何第三方库。
+#   nau_autologin.pyw   纯标准库（Windows 保活）
+#   session_manager.py  纯标准库（门户会话管理）
+#   sessions.py         纯标准库
+#   diagnose.py         纯标准库
+#   linux/nau_keepalive.py  纯标准库（树莓派保活）
+#
+# 仅 CAS OAuth 自动登录脚本需要以下第三方库：
+#   nau_portal_login.py
+# 它用于把「CAS 统一身份认证 → eportal 授权」这一步自动化，含验证码识别。
+# 如果只跑保活、不启用自动登录，可以不安装这些依赖
+# （portal_login 会退回直连方式，失败时提示手动浏览器认证）。
+
+# ---------------------------------------------------------------------------
+# CAS 自动登录（nau_portal_login.py）
+# ---------------------------------------------------------------------------
+
+# HTTP 会话与 Cookie 管理
+requests>=2.31,<3
+
+# AES-CBC 密码加密，复刻 authserver/encrypt.js
+# 注意：提供 Crypto 包的可能是 pycryptodome 或 pycryptodomex（后者导入名为 Cryptodome）。
+# 本项目按 pycryptodome 的 Crypto.* 路径导入。
+pycryptodome>=3.19
+
+# 验证码图片处理
+Pillow>=10.0
+
+# 验证码 OCR
+# 会连带安装 numpy / onnxruntime / opencv-python（Windows）
+# Linux 上 ddddocr 依赖 opencv-python-headless
+ddddocr>=1.5

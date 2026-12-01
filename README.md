@@ -36,7 +36,9 @@ NAU-AutoLogin/
 ├── .env.example          # 凭据示例模板
 ├── .gitignore            # Git 忽略配置
 ├── config.ini            # 运行策略配置 (网卡名称、检测周期、AP 优选参数等)
+├── requirements.txt      # 第三方依赖声明 (仅 CAS 自动登录需要，保活本身零依赖)
 ├── nau_autologin.pyw     # 核心守护进程 (pythonw 静默常驻、双网卡调度、AP 优选)
+├── nau_portal_login.py   # CAS OAuth 自动登录 (AES 密码加密 + 验证码 OCR，需第三方库)
 ├── diagnose.py           # 多维只读自检与 AP 诊断工具 (单次运行输出完整状态)
 ├── session_manager.py    # 门户会话管理 (在线列表/强制下线/IP 交接清理, 纯标准库跨平台)
 ├── sessions.py           # 会话管理命令行工具 (列表/下线/流量巡检/历史详单)
@@ -59,12 +61,36 @@ NAU-AutoLogin/
 ```ini
 NAU_USERNAME=your_student_id
 NAU_PASSWORD=your_password
-NAU_PORTAL_IP=10.255.254.23
-NAU_DOMAIN=default
+
+# 以下端点已适配 2026-12 现状，通常无需修改
+NAU_PORTAL_IP=10.255.252.12
+NAU_PORTAL_API=http://10.255.252.12:803/eportal/portal/
+NAU_WLAN_AC_IP=10.255.255.22
+NAU_CAS_BASE=https://cas.nau.edu.cn
+NAU_OAUTH_CLIENT_ID=1567822621675417600
 NAU_DETECT_URL=http://connect.rom.miui.com/generate_204
 ```
 
-### 2. 检查与调整运行策略 (`config.ini`)
+> 2026-11 校园网改造：旧自服务门户 `10.255.254.23` 已下线，
+> 现为深澜 eportal（`10.255.252.12`）。旧地址不再可用。
+
+### 2. 安装依赖（可选，仅自动登录需要）
+
+**保活主程序零第三方依赖**，只跑保活无需安装任何东西。
+只有 CAS OAuth 自动登录（`nau_portal_login.py`）需要额外依赖：
+
+```bash
+pip install -r requirements.txt
+```
+
+包含 `requests` / `pycryptodome` / `Pillow` / `ddddocr`。
+其中 `ddddocr` 用于识别 CAS 登录验证码，会连带安装
+`numpy` / `onnxruntime` / `opencv-python`（Linux 上为 `opencv-python-headless`）。
+
+不装也能运行：主程序调用自动登录失败时会退回直连方式，
+再失败则在报表中提示手动浏览器认证，不会静默丢数据。
+
+### 3. 检查与调整运行策略 (`config.ini`)
 根据本机实际网卡名称配置：
 ```ini
 [adapter]
@@ -82,7 +108,7 @@ cooldown_seconds = 300
 max_daily_reassociations = 15
 ```
 
-### 3. 一键运行只读诊断
+### 4. 一键运行只读诊断
 在部署前，建议先运行自检脚本排查当前网络与 AP 拓扑：
 ```powershell
 python diagnose.py
@@ -93,7 +119,7 @@ python diagnose.py
 - 周围同 SSID 下所有可见 AP 评分排序与优化建议；
 - 账号全量在线会话与外网 204 探针检测。
 
-### 4. 一键部署开机自启
+### 5. 一键部署开机自启
 在 PowerShell 中执行：
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1
