@@ -23,28 +23,85 @@ Location: /home/dc/projects/NAU-AutoLogin
    - 外部 netsh 命令显式注入 CREATE_NO_WINDOW (0x08000000) 与 SW_HIDE
    - 基于 Local 命名互斥体实现单实例锁
    - 自动日志轮转与异常安全流重定向
+
+分层约定 (2026-12 重构，见 docs/FIX_SPEC_2026-12.md):
+  nau_core.py  平台无关核心层: HTTP / 门户协议 / 判活 / 单条会话注销 / MAC·IPv6 解析
+  nau_auth.py  唯一认证实现 (CAS OAuth)
+  本文件只保留 Windows 专属职责: Win32 网卡直读、WLAN 控制、AP 优选、双网卡调度。
+
+判活与登录必须绑定源 IP (需求 4): 双网卡机器上不绑源时 online_list 会从错误的网卡出口
+发出，服务端按来源 IP 反查 (F1/F10) 后必然判定未在线，进而触发登录风暴。
 """
 
 import sys
 import os
 import time
-import json
-import base64
 import subprocess
-import socket
-import struct
-import urllib.request
-import urllib.error
-import urllib.parse
-import uuid
-import http.client
 import logging
 import logging.handlers
-from datetime import datetime, date
+from datetime import date
 import ctypes
 from ctypes import wintypes
 import configparser
 import re
+
+# ==================== 平台无关核心层 / 唯一认证实现 ====================
+# 多人并行开发期模块可能短暂缺失，因此 import 失败不允许让守护进程崩在启动阶段:
+# 记录失败原因，调用点返回明确错误信息 (判活 -> QUERY_ERROR，登录 -> False + 原因)。
+
+_HELPER_DIR = os.path.dirname(os.path.abspath(__file__))
+if _HELPER_DIR not in sys.path:
+    sys.path.insert(0, _HELPER_DIR)
+
+try:
+    import nau_core
+    CORE_IMPORT_ERROR = None
+except Exception as _core_exc:  # 含 ImportError 及其依赖缺失
+    nau_core = None
+    CORE_IMPORT_ERROR = _core_exc
+
+try:
+    from nau_core import (
+        DEFAULT_PORTAL_IP,
+        DEFAULT_PORTAL_API,
+        DEFAULT_AC_IP,
+        DEFAULT_AC_NAME,
+        PortalError,
+        TransportError,
+        PortalRejected,
+    )
+except Exception:  # nau_core 缺失时用契约默认值兜底，保证本模块始终可导入
+    DEFAULT_PORTAL_IP = "10.255.252.12"
+    DEFAULT_PORTAL_API = "http://10.255.252.12:803/eportal/portal/"
+    DEFAULT_AC_IP = "10.255.255.22"
+    DEFAULT_AC_NAME = "bras"
+
+    class PortalError(Exception):
+        """nau_core 缺失时的占位异常基类 (仅用于保持 except 子句语法有效)"""
+
+    class TransportError(PortalError):
+        """占位: 网络/解析失败 (真实实现在 nau_core)"""
+
+    class PortalRejected(PortalError):
+        """占位: 门户返回 result != 1 (真实实现在 nau_core)"""
+
+try:
+    import nau_auth
+    AUTH_IMPORT_ERROR = None
+except Exception as _auth_exc:
+    nau_auth = None
+    AUTH_IMPORT_ERROR = _auth_exc
+
+# 传输层异常元组: check_portal_online 必须把这类失败映射为 QUERY_ERROR。
+# nau_core 缺失时元组里是占位类，语法与行为保持一致，不会因缺模块而改变三态语义。
+_TRANSPORT_ERRORS = (TransportError,)
+
+# CAS 端点默认值: 优先取 nau_auth 的契约常量，缺失时用同一默认值，避免 settings 出现空串
+_CAS_DEFAULT_BASE = getattr(nau_auth, "DEFAULT_CAS_BASE", "https://cas.nau.edu.cn")
+_CAS_DEFAULT_CLIENT_ID = getattr(nau_auth, "DEFAULT_CLIENT_ID", "1567822621675417600")
+_CAS_DEFAULT_OAUTH_CB = getattr(
+    nau_auth, "DEFAULT_OAUTH_CB",
+    "http://10.255.252.12:801/eportal/portal/oauth/login")
 
 # ==================== Win32 单实例互斥体 ====================
 
@@ -89,13 +146,13 @@ def load_env():
         os.path.join(get_script_dir(), ".env"),
         os.path.join(get_default_user_dir(), ".env")
     ]
-    
+
     target_env = None
     for p in env_paths:
         if os.path.exists(p):
             target_env = p
             break
-            
+
     if target_env:
         try:
             with open(target_env, "r", encoding="utf-8", errors="replace") as f:
@@ -116,24 +173,45 @@ def load_env():
         except Exception:
             pass
 
+def env_bool(name, default=False):
+    """
+    读取布尔型环境变量。
+    真值: 1/true/yes/on; 假值: 0/false/no/off; 其它 (含未设置) 回落 default。
+    与 nau_auth 对 NAU_USE_PROXY 的解析保持一致，避免两处解析规则打架。
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    token = str(raw).strip().lower()
+    if token in ("1", "true", "yes", "on"):
+        return True
+    if token in ("0", "false", "no", "off"):
+        return False
+    return default
+
 def load_settings():
     """
     加载 config.ini 配置项，并结合环境变量中的敏感认证凭据。
+
+    2026-12 配置清理 (需求 12):
+      - 删除已无意义的 DOMAIN (项目内已无明文 legacy 登录)
+      - 新增 STATE_PATH (会话交接状态文件) / CAS_USE_PROXY / MAX_CAPTCHA_RETRY
+      - PORTAL_API / WLAN_AC_IP 默认值统一取自 nau_core 契约常量，避免多处硬编码漂移
     """
     load_env()
-    
+
     config_paths = [
         os.path.join(get_script_dir(), "config.ini"),
         os.path.join(get_default_user_dir(), "config.ini")
     ]
-    
+
     cfg = configparser.ConfigParser()
     target_cfg = None
     for p in config_paths:
         if os.path.exists(p):
             target_cfg = p
             break
-            
+
     if target_cfg:
         try:
             cfg.read(target_cfg, encoding="utf-8")
@@ -145,25 +223,32 @@ def load_settings():
         # 认证凭据 (优先从环境变量读取)
         "USERNAME": os.environ.get("NAU_USERNAME", "").strip(),
         "PASSWORD": os.environ.get("NAU_PASSWORD", "").strip(),
-        "PORTAL_IP": os.environ.get("NAU_PORTAL_IP", "10.255.252.12").strip(),
+        "PORTAL_IP": (os.environ.get("NAU_PORTAL_IP", "").strip() or DEFAULT_PORTAL_IP),
         # 深澜 eportal API 基址（2026-12-01 实测：门户从 10.255.254.23 迁到 10.255.252.12:803）
-        "PORTAL_API": os.environ.get("NAU_PORTAL_API", "http://10.255.252.12:803/eportal/portal/").strip(),
-        # 认证服务器（AC）IP，出现在 a79.htm 的 wlanacip 参数里
-        "WLAN_AC_IP": os.environ.get("NAU_WLAN_AC_IP", "10.255.255.22").strip(),
-        "DOMAIN": os.environ.get("NAU_DOMAIN", "default").strip(),
-        "DETECT_URL": os.environ.get("NAU_DETECT_URL", "http://connect.rom.miui.com/generate_204").strip(),
-        
+        "PORTAL_API": (os.environ.get("NAU_PORTAL_API", "").strip() or DEFAULT_PORTAL_API),
+        # 认证服务器（AC）IP/名称，出现在 a79.htm 的 wlanacip 参数里
+        "WLAN_AC_IP": (os.environ.get("NAU_WLAN_AC_IP", "").strip() or DEFAULT_AC_IP),
+        "WLAN_AC_NAME": (os.environ.get("NAU_WLAN_AC_NAME", "").strip() or DEFAULT_AC_NAME),
+        "DETECT_URL": (os.environ.get("NAU_DETECT_URL", "").strip()
+                       or "http://connect.rom.miui.com/generate_204"),
+
+        # CAS OAuth 认证参数 (仅环境变量可覆盖，非敏感项)
+        "CAS_BASE": (os.environ.get("NAU_CAS_BASE", "").strip() or _CAS_DEFAULT_BASE),
+        "OAUTH_CLIENT_ID": (os.environ.get("NAU_OAUTH_CLIENT_ID", "").strip() or _CAS_DEFAULT_CLIENT_ID),
+        "OAUTH_CALLBACK": (os.environ.get("NAU_OAUTH_CALLBACK", "").strip() or _CAS_DEFAULT_OAUTH_CB),
+        "COOKIE_FILE": os.environ.get("NAU_COOKIE_FILE", "").strip(),
+
         # 网卡配置
         "ETH_NAME": cfg.get("adapter", "eth_name", fallback="以太网 2").strip(),
         "WLAN_NAME": cfg.get("adapter", "wlan_name", fallback="WLAN").strip(),
         "WLAN_PROFILE": cfg.get("adapter", "wlan_profile", fallback="i-NAU").strip(),
-        
+
         # 故障转移
         "CHECK_INTERVAL": cfg.getint("failover", "check_interval", fallback=30),
         "DISCONNECT_WLAN_WHEN_WIRED_HEALTHY": cfg.getboolean("failover", "disconnect_wlan_when_wired_healthy", fallback=True),
         "WIRED_STABLE_CYCLES": cfg.getint("failover", "wired_stable_cycles", fallback=2),
         "ALLOW_OVERRIDE_OTHER_SSID": cfg.getboolean("failover", "allow_override_other_ssid", fallback=False),
-        
+
         # AP 优选
         "ENABLE_AP_OPTIMIZE": cfg.getboolean("ap_optimization", "enable_ap_optimize", fallback=True),
         "WEAK_SIGNAL_THRESHOLD": cfg.getint("ap_optimization", "weak_signal_threshold", fallback=45),
@@ -172,20 +257,31 @@ def load_settings():
         "HYSTERESIS_MARGIN": cfg.getint("ap_optimization", "hysteresis_margin", fallback=15),
         "COOLDOWN_SECONDS": cfg.getint("ap_optimization", "cooldown_seconds", fallback=300),
         "MAX_DAILY_REASSOCIATIONS": cfg.getint("ap_optimization", "max_daily_reassociations", fallback=15),
-        
+
         # 会话管理 (IP 交接清理, 替代白名单方案)
         "ENABLE_SESSION_CLEANUP": cfg.getboolean("session_mgmt", "enable_session_cleanup", fallback=True),
         "RECENT_IPS_MAX": cfg.getint("session_mgmt", "recent_ips_max", fallback=5),
+
+        # CAS 认证行为 (需求 1 + 需求 2)
+        # NAU_USE_PROXY 环境变量优先 (与 nau_auth.load_config 同源)，否则读 [cas] use_proxy
+        "CAS_USE_PROXY": env_bool(
+            "NAU_USE_PROXY",
+            cfg.getboolean("cas", "use_proxy", fallback=False)),
+        "MAX_CAPTCHA_RETRY": cfg.getint("cas", "max_captcha_retry", fallback=15),
 
         # 日志
         "LOG_PATH": cfg.get("logging", "log_path", fallback="").strip(),
         "LOG_MAX_BYTES": cfg.getint("logging", "log_max_bytes", fallback=5242880),
         "LOG_BACKUP_COUNT": cfg.getint("logging", "log_backup_count", fallback=3),
     }
-    
+
+    # 会话交接状态文件: 配置为空时落到用户部署目录，供 nau_core.cleanup_stale 读写
+    state_path = cfg.get("session_mgmt", "state_path", fallback="").strip()
+    settings["STATE_PATH"] = state_path or os.path.join(get_default_user_dir(), "state.json")
+
     if not settings["LOG_PATH"]:
         settings["LOG_PATH"] = os.path.join(get_default_user_dir(), "autologin.log")
-        
+
     return settings
 
 # ==================== 运行时日志记录 ====================
@@ -198,14 +294,14 @@ def init_logging(log_path, max_bytes=5242880, backup_count=3):
     logger = logging.getLogger("nau_autologin")
     logger.setLevel(logging.INFO)
     logger.handlers.clear()
-    
+
     log_dir = os.path.dirname(os.path.abspath(log_path))
     if log_dir and not os.path.exists(log_dir):
         try:
             os.makedirs(log_dir, exist_ok=True)
         except Exception:
             pass
-            
+
     try:
         rfh = logging.handlers.RotatingFileHandler(
             log_path,
@@ -218,7 +314,7 @@ def init_logging(log_path, max_bytes=5242880, backup_count=3):
         logger.addHandler(rfh)
     except Exception:
         pass
-        
+
     app_logger = logger
 
     class SafeLogStream:
@@ -257,6 +353,25 @@ def log(level, msg):
             app_logger.info(msg)
     except Exception:
         pass
+
+class CoreLoggerBridge:
+    """
+    nau_core.cleanup_stale(logger=...) 的日志适配器。
+
+    核心层约定 logger 为可调用对象，但不同实现可能按 logger(level, msg) 调用，
+    也可能只传一条消息。这里两种签名都接受，避免因签名不一致让清理静默失效。
+    """
+
+    def __call__(self, *args):
+        try:
+            if len(args) >= 2:
+                log(str(args[0]), str(args[1]))
+            elif len(args) == 1:
+                log("INFO", str(args[0]))
+        except Exception:
+            pass
+
+# ==================== Win32 内存级网卡查询 ====================
 
 # ==================== Win32 内存级网卡查询 ====================
 
@@ -614,408 +729,267 @@ def trigger_ap_reassociate(profile_name):
     time.sleep(2)
     connect_wlan(profile_name)
 
-# ==================== IP 绑定 HTTP 与门户认证协议 ====================
+# ==================== 门户判活 / 登录 / 外网探针 ====================
+# 本段只做"参数组装 + 结果语义映射"，不含任何协议实现：
+#   HTTP 与 JSONP、online_list 反查、单条注销 -> nau_core（唯一实现）
+#   CAS OAuth 认证（含验证码、绑源适配器）   -> nau_auth（唯一实现）
+# 守护进程只需要把 nau_core 的返回值翻译成主循环依赖的三态语义。
 
-class BoundHTTPHandler(urllib.request.HTTPHandler):
-    """绑定特定源 IP 的 HTTP Handler"""
-    def __init__(self, source_ip):
-        super().__init__()
-        self.source_ip = source_ip
+# 判活三态（主循环依赖，语义不可变）
+SESSION_ACTIVE = 1      # 确认本机在门户在线
+NO_SESSION = 0          # 确认本机不在线（需要登录）
+QUERY_ERROR = -1        # 查询本身失败（网络抖动/解析失败），不等于掉线
 
-    def http_open(self, req):
-        return self.do_open(self._build_connection, req)
-
-    def _build_connection(self, host, timeout=8):
-        return http.client.HTTPConnection(host, timeout=timeout, source_address=(self.source_ip, 0))
-
-class BoundHTTPSHandler(urllib.request.HTTPSHandler):
-    """绑定特定源 IP 的 HTTPS Handler"""
-    def __init__(self, source_ip, context=None):
-        super().__init__(context=context)
-        self.source_ip = source_ip
-
-    def https_open(self, req):
-        return self.do_open(self._build_connection, req)
-
-    def _build_connection(self, host, timeout=8):
-        return http.client.HTTPSConnection(host, timeout=timeout, source_address=(self.source_ip, 0), context=self._context)
-
-class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """拦截 302/301 探测重定向"""
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-def http_request(url, source_ip=None, data=None, headers=None, timeout=8, allow_redirects=True):
-    """统一 HTTP 请求，支持源 IP 绑定并绕过本地系统代理"""
-    handlers = [urllib.request.ProxyHandler({})]
-    if not allow_redirects:
-        handlers.append(NoRedirectHandler())
-    if source_ip:
-        handlers.append(BoundHTTPHandler(source_ip))
-        handlers.append(BoundHTTPSHandler(source_ip))
-    opener = urllib.request.build_opener(*handlers)
-    
-    req_headers = {"User-Agent": "NAU-AutoLogin/2.0"}
-    if headers:
-        req_headers.update(headers)
-        
-    payload = None
-    if data is not None:
-        if isinstance(data, (dict, list)):
-            payload = json.dumps(data).encode("utf-8")
-            req_headers["Content-Type"] = "application/json"
-        elif isinstance(data, str):
-            payload = data.encode("utf-8")
-        elif isinstance(data, bytes):
-            payload = data
-            
-    req = urllib.request.Request(url, data=payload, headers=req_headers)
-    with opener.open(req, timeout=timeout) as resp:
-        status_code = resp.getcode() if hasattr(resp, "getcode") else getattr(resp, "status", 200)
-        final_url = resp.geturl() if hasattr(resp, "geturl") else url
-        return status_code, resp.read().decode("utf-8", errors="replace"), final_url
-
-def int_to_ipv4(val):
-    """大端整数 IP 转标准 IPv4 字符串"""
-    if val is None:
-        return None
-    if isinstance(val, str):
-        val = val.strip()
-        if "." in val:
-            return val
-        try:
-            val = int(val)
-        except ValueError:
-            return None
-    if isinstance(val, int):
-        try:
-            return socket.inet_ntoa(struct.pack(">I", val))
-        except Exception:
-            return None
-    return None
-
-SESSION_ACTIVE = 1
-NO_SESSION = 0
-QUERY_ERROR = -1
-
-# 守护进程启动时注入，供 check_portal_online 内部取用
+# 守护进程启动时注入，供未显式传 settings 的调用点取用
 _RUNTIME_SETTINGS = {}
 
-def http_get(url, params=None, source_ip=None, timeout=8):
-    """
-    GET 请求，params 拼到 query string。
-    深澜 eportal 全部接口都是 JSONP + GET，必须走这个而不是 http_request 的 POST 分支。
-    """
-    if params:
-        qs = urllib.parse.urlencode(params, doseq=True)
-        url = url + ("&" if "?" in url else "?") + qs
-    return http_request(url, source_ip=source_ip, timeout=timeout)
-
-
-def _parse_jsonp(text):
-    """
-    剥掉 JSONP 外壳并解析 JSON。
-    深澜 eportal 的回调名由服务端决定（实测固定返回 dr0001），
-    不能用自己传入的 callback 名去匹配，否则永远解析失败。
-    """
-    if not text:
-        raise ValueError("empty response")
-    stripped = text.strip()
-    m = re.match(r'^\s*[A-Za-z_][A-Za-z0-9_]*\s*\((.*)\)\s*;?\s*$', stripped, re.S)
-    payload = m.group(1) if m else stripped
-    return json.loads(payload)
-
-
-def _portal_api_base(settings):
-    return settings.get("PORTAL_API", "http://10.255.252.12:803/eportal/portal/").rstrip('/') + '/'
-
+def portal_api_base(settings):
+    """取 eportal API 基址；settings 缺失时回落 nau_core 的契约默认值。"""
+    if not settings:
+        return DEFAULT_PORTAL_API
+    base = (settings.get("PORTAL_API") or DEFAULT_PORTAL_API).strip()
+    return base.rstrip("/") + "/"
 
 def get_local_mac(adapter_name=None):
     """
     读取指定网卡的 MAC（12 位小写十六进制，无分隔符）。
 
     不能用 uuid.getnode()：它只返回一块网卡，双网卡机器上会取错那一块
-    （实测本机取到的是 WLAN 的 c85ea97c0d13，而有线是 e89c257b390e）。
+    （实测本机取到的是 WLAN 的 c85ea97c0d13，而有线是 e89c257b390e，F12）。
     这里直接按 FriendlyName 从 GetAdaptersAddresses 精确取。
-
-    adapter_name 为空时退回 uuid.getnode()，仅作兜底。
+    网卡名缺失或该网卡无 MAC 时返回空串，由调用方显式记录 "(unknown)"，
+    绝不猜测、也不退回 uuid.getnode()。
     """
-    if adapter_name:
-        try:
-            adapters = get_all_adapters()
-            info = adapters.get(adapter_name)
-            if info and info.get("mac"):
-                return info["mac"]
-        except Exception:
-            pass
-
-    cached = getattr(get_local_mac, "_fallback", None)
-    if cached is not None:
-        return cached
+    if not adapter_name:
+        return ""
     try:
-        node = uuid.getnode()
-        if node and not (node >> 40) & 1:
-            mac = "%012x" % node
-            get_local_mac._fallback = mac
-            return mac
+        info = get_all_adapters().get(adapter_name)
+        if info and info.get("mac"):
+            return info["mac"]
     except Exception:
         pass
-    get_local_mac._fallback = ""
     return ""
 
-
-def _mac_for_ip(settings, local_ip):
+def get_adapter_mac_overview(settings):
     """
-    按本机 IP 反查所属网卡的 MAC，保证 mac/find 用对网卡。
-    双网卡机器上按 uuid.getnode() 或固定别名取都会拿错。
+    按配置的两张网卡分别输出 MAC，用于启动日志核对是否取对了网卡。
+    返回形如 '以太网 2=e89c257b390e, WLAN=c85ea97c0d12' 的字符串。
     """
-    try:
-        for name, info in get_all_adapters().items():
-            if local_ip in (info.get("all_ips") or []) and info.get("mac"):
-                return info["mac"]
-    except Exception:
-        pass
-    # 退回配置里的网卡名
+    parts = []
     for key in ("ETH_NAME", "WLAN_NAME"):
-        alias = settings.get(key)
-        if alias:
-            try:
-                info = get_all_adapters().get(alias)
-                if info and info.get("mac"):
-                    return info["mac"]
-            except Exception:
-                pass
-    return get_local_mac()
+        alias = (settings.get(key) or "").strip()
+        if not alias:
+            continue
+        mac = get_local_mac(alias) or "(unknown)"
+        parts.append("%s=%s" % (alias, mac))
+    return ", ".join(parts) if parts else "(unknown)"
 
-
-def get_online_sessions(settings, local_ip, bind_source=False):
+def check_portal_online(portal_ip, local_ip, bind_source=True, settings=None):
     """
-    查询账号当前所有在线会话。
-    返回 (ok, sessions, reason)。sessions 每项含 online_ip / online_mac /
-    online_ipv6_1 / online_session / time_long。
+    统一判活入口：判断 local_ip 是否真的在门户在线（需求 8）。
 
-    2026-12-01 逆向后确认：深澜 eportal 用 mac/find?find_mac=1 返回**账号下全量**
-    在线列表，取代了旧版 10.255.254.23 的 /api/portal/v1/getinfo。
+    bind_source 默认 True（需求 4）。双网卡机器上必须把查询绑定到 local_ip：
+    online_list 由服务端按**请求来源 IP** 反查（F1/F10），不绑源时内核会按路由表
+    选出口，WLAN 的查询可能从有线发出，必然返回"未在线"，进而触发登录风暴。
+    bind_source 仅为兼容旧签名而保留，正常路径一律保持 True。
 
-    注意：本函数返回的是账号下所有设备，含同账号的手机/笔记本等。
-    判断"本机是否在线"应优先用 get_online_session_exact()（online_list），
-    它由服务端按来源 IP 反查，只含本机。
-    """
-    api = _portal_api_base(settings)
-    src = local_ip if bind_source else None
-    query = {
-        "callback": "cb",
-        "user_account": settings.get("USERNAME", ""),
-        "login_method": 1,
-        "find_mac": 1,
-        "wlan_user_ip": local_ip,
-        "wlan_user_mac": _mac_for_ip(settings, local_ip),
-        "jsVersion": "4.X",
-        "lang": "zh",
-    }
-    try:
-        status, body, _ = http_get(api + "mac/find", params=query, source_ip=src, timeout=8)
-        data = _parse_jsonp(body)
-        if not isinstance(data, dict):
-            return False, [], "mac/find 返回非 JSON 对象"
-        if data.get("result") != 1:
-            return False, [], "mac/find result=%s msg=%s" % (data.get("result"), data.get("msg"))
-        return True, (data.get("list") or []), "ok (total=%s)" % data.get("total")
-    except Exception as e:
-        return False, [], "mac/find 请求失败: %s" % e
+    返回 (SESSION_ACTIVE | NO_SESSION | QUERY_ERROR, row_or_None, reason)。
 
-
-def get_online_session_exact(settings, local_ip, bind_source=False):
-    """
-    用 online_list 查询**本机精确**的在线会话。
-
-    2026-12-01 逆向自门户 a41.js 的 checkStatus()：当 check_online_method == 1 时，
-    门户本身就用这个接口判在线，因此它是最权威的判据。
-
-    与 mac/find 的关键差异：
-      - online_list 服务端按请求来源 IP 反查，只返回本机（实测 total=1）
-      - mac/find 按 user_account 过滤，会带上同账号其他设备（实测 total=2）
-    掉线检测必须用前者，否则同账号有其他设备在线时会误判本机仍在线。
-
-    参数按门户原文传：大写 MAC + base64 的 ip/ipv6/acip。
-    实测这些参数其实不影响结果（服务端按来源 IP 反查），
-    保持一致只为不依赖服务端的宽松实现。
-
-    返回 (ok, session_dict_or_None, reason)。
-    """
-    api = _portal_api_base(settings)
-    src = local_ip if bind_source else None
-    mac = _mac_for_ip(settings, local_ip)
-
-    def b64(s):
-        return base64.b64encode((s or "").encode("utf-8")).decode()
-
-    query = {
-        "callback": "cb",
-        "user_account": "",
-        "user_password": "",
-        "wlan_user_mac": (mac or "").upper(),
-        "wlan_user_ip": b64(local_ip),
-        "wlan_user_ipv6": b64(settings.get("_LOCAL_IPV6", "")),
-        "jsVersion": "4.X",
-        "uuid": "00000000-0000-0000-0000-000000000000",
-        "login_method": 1,
-        "wlan_ac_ip": b64(settings.get("WLAN_AC_IP", "")),
-    }
-    try:
-        status, body, _ = http_get(api + "online_list", params=query,
-                                   source_ip=src, timeout=8)
-        data = _parse_jsonp(body)
-        if not isinstance(data, dict):
-            return False, None, "online_list 返回非 JSON 对象"
-        if data.get("result") != 1:
-            return False, None, "online_list result=%s msg=%s" % (
-                data.get("result"), data.get("msg"))
-        rows = data.get("list") or []
-        for row in rows:
-            if str(row.get("online_ip", "")).strip() == local_ip:
-                return True, row, "exact online session=%s" % row.get("online_session")
-        return True, None, "online_list total=%s，不含 %s" % (data.get("total"), local_ip)
-    except Exception as e:
-        return False, None, "online_list 请求失败: %s" % e
-
-
-def check_portal_online(portal_ip, local_ip, bind_source=False, settings=None):
-    """
-    三态检查 local_ip 是否在门户在线。
-
-    返回语义保持不变（SESSION_ACTIVE / NO_SESSION / QUERY_ERROR）。
-
-    判定顺序（2026-12-01 优化）：
-      1. online_list —— 服务端按来源 IP 反查，只含本机，最准
-      2. mac/find    —— 按账号查全部设备，需自行按 IP 过滤，作兜底
+    关键：nau_core 抛 TransportError 时必须映射为 QUERY_ERROR。
+    若误映射成 NO_SESSION，一次网络抖动就会被当成掉线并立刻发起登录。
     """
     global _RUNTIME_SETTINGS
     if settings is None:
         settings = _RUNTIME_SETTINGS
-    if not settings:
-        return QUERY_ERROR, None, "settings 未初始化"
+    if nau_core is None:
+        return QUERY_ERROR, None, "nau_core 不可用（判活核心缺失）: %s" % (CORE_IMPORT_ERROR,)
+    if not local_ip:
+        return QUERY_ERROR, None, "local_ip 为空，无法判活"
 
-    # 1) 首选精确接口
-    ok, row, reason = get_online_session_exact(settings, local_ip, bind_source=bind_source)
-    if ok:
-        if row is not None:
-            return SESSION_ACTIVE, row, reason
-        return NO_SESSION, None, reason
-    # 精确接口不可用时记下原因，继续走账号级兜底
-    exact_reason = reason
-
-    # 2) 兜底：账号级列表 + 自行按 IP 过滤
-    ok2, sessions, reason2 = get_online_sessions(settings, local_ip, bind_source=bind_source)
-    if not ok2:
-        return QUERY_ERROR, None, "%s；兜底也失败: %s" % (exact_reason, reason2)
-
-    for row in sessions:
-        if str(row.get("online_ip", "")).strip() == local_ip:
-            return SESSION_ACTIVE, row, "session active for %s (session=%s)" % (
-                local_ip, row.get("online_session"))
-    return NO_SESSION, None, "no active session for %s in mac/find (total=%d)" % (local_ip, len(sessions))
-
-
-def portal_login(portal_ip, local_ip, settings, bind_source=False):
-    """
-    向校园网门户发送登录认证请求。
-
-    2026-12-01 实测：门户已切到 CAS 统一身份认证 + OAuth2，
-    旧版的「POST 账号密码到 /api/portal/v1/login」已不存在。
-    现在走两种方式：
-      1) 优先调用 nau_portal_login.py（纯 HTTP 复刻 CAS，含验证码 OCR）
-      2) 直连 eportal 的 login 接口作为兜底尝试
-
-    成功后 eportal 会返回 2.htm 并将 IP 认证放行；
-    注意「从Radius获取错误代码失败」是 eportal 侧的二次操作提示，
-    实测不影响认证结果（外网探针 204），故以在线校验为准。
-    """
-    account = settings.get("USERNAME", "")
-    password = settings.get("PASSWORD", "")
-    if not account or not password:
-        return False, "login aborted: NAU_USERNAME or NAU_PASSWORD not configured"
-
-    # --- 方式 1：调用 CAS OAuth 自动登录脚本 ---
-    helper = os.path.join(get_script_dir(), "nau_portal_login.py")
-    if not os.path.exists(helper):
-        helper = os.path.join(get_default_user_dir(), "nau_portal_login.py")
-    if os.path.exists(helper):
-        try:
-            py = sys.executable or "python"
-            # pythonw 下 sys.executable 是 pythonw，改用同名 python
-            if py.lower().endswith("pythonw.exe"):
-                cand = os.path.join(os.path.dirname(py), "python.exe")
-                if os.path.exists(cand):
-                    py = cand
-            proc = subprocess.run(
-                [py, helper, "--force", "--quiet"],
-                capture_output=True, text=True, timeout=240,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            out = ((proc.stdout or "") + (proc.stderr or "")).strip()
-            if proc.returncode == 0:
-                return True, "CAS OAuth 登录成功: %s" % (out.splitlines()[-1] if out else "ok")
-            return False, "CAS OAuth 登录失败(rc=%d): %s" % (proc.returncode, out[-300:])
-        except subprocess.TimeoutExpired:
-            return False, "CAS OAuth 登录超时(240s)"
-        except Exception as e:
-            return False, "CAS OAuth 调用异常: %s" % e
-
-    # --- 方式 2：兜底，直连 eportal login 接口 ---
-    api = _portal_api_base(settings)
+    api_base = portal_api_base(settings)
     src = local_ip if bind_source else None
-    query = {
-        "callback": "cb",
-        "login_method": 0,
-        "user_account": account,
-        "user_password": password,
-        "wlan_user_ip": local_ip,
-        "wlan_user_mac": _mac_for_ip(settings, local_ip),
-        "jsVersion": "4.X",
-        "lang": "zh",
-    }
-    try:
-        status, body, _ = http_get(api + "login", params=query, source_ip=src, timeout=8)
-        resp = _parse_jsonp(body) or {}
-        rc = resp.get("result")
-        msg = resp.get("msg") or ""
-        if rc == 1 or rc == "ok":
-            return True, "login success (result=%s, msg=%s)" % (rc, msg)
-        return False, ("login rejected (result=%s, msg=%s)。"
-                       "门户为 CAS 统一身份认证，脚本直登被拒时请在浏览器访问 "
-                       "http://%s/3.htm 完成一次认证。" % (rc, msg, portal_ip))
-    except Exception as e:
-        return False, "login request error: %s" % e
 
+    try:
+        online, row, reason = nau_core.is_online(local_ip, api_base=api_base, source_ip=src)
+    except _TRANSPORT_ERRORS as exc:
+        # 传输层失败：明确标记为"查询失败"，交给主循环的容错分支处理
+        return QUERY_ERROR, None, "online_list 传输失败: %s" % exc
+    except PortalError as exc:
+        return QUERY_ERROR, None, "online_list 门户错误: %s" % exc
+    except Exception as exc:
+        return QUERY_ERROR, None, "online_list 调用异常: %s" % exc
+
+    if online:
+        return SESSION_ACTIVE, row, reason or "online"
+    return NO_SESSION, row, reason or "not online"
 
 def check_external_probe(probe_url, source_ip=None, timeout=8):
-    """通过 204 探针检测外网真实连通性 (带重定向拦截)"""
+    """
+    外网连通探针（204/200 判定），可用于判断"门户在线但实际无出口"的场景。
+
+    走 nau_core.http_get，保持全项目只有一层 HTTP 实现。门户劫持会表现为
+    302/200 且落在门户页面，因此同时校验状态码、跳转终址与正文特征。
+    """
+    if nau_core is None:
+        return False, "nau_core 不可用（探针无法发起）: %s" % (CORE_IMPORT_ERROR,)
     try:
-        status, body, final_url = http_request(probe_url, source_ip=source_ip, timeout=timeout, allow_redirects=False)
-        if status == 204:
-            return True, "external probe 204 OK"
-        if status == 200 and ("10.255.252.12" not in body and "10.255.254.23" not in body and "portal" not in body.lower()):
-            return True, "external probe 200 OK"
-        return False, f"captive portal or redirect detected (status={status})"
-    except Exception as e:
-        return False, f"external probe unreachable: {e}"
+        status, body, final_url = nau_core.http_get(probe_url, source_ip=source_ip, timeout=timeout)
+    except Exception as exc:
+        return False, "external probe unreachable: %s" % exc
+
+    if status == 204:
+        return True, "external probe 204 OK"
+    if 300 <= status < 400:
+        return False, "captive portal redirect detected (status=%s -> %s)" % (status, final_url)
+    if status != 200:
+        return False, "external probe unexpected status=%s" % status
+
+    text = body or ""
+    # 门户/劫持页特征：正文或跳转终址命中任一，即说明被劫持到内网登录页
+    hints = ("10.255.252.12", "10.255.254.23", "eportal", "drcom", "portal")
+    haystack = (text + " " + (final_url or "")).lower()
+    if any(h in haystack for h in hints):
+        return False, "captive portal page detected (status=200, final=%s)" % final_url
+    return True, "external probe 200 OK"
+
+def build_auth_config(portal_ip, settings):
+    """
+    把 settings 组装成 nau_auth.AuthConfig。
+
+    只做字段映射，不含任何认证逻辑；use_proxy 与 max_captcha_retry 来自
+    [cas] 段或 NAU_USE_PROXY 环境变量（需求 1/需求 2）。
+    """
+    if nau_auth is None:
+        raise RuntimeError("nau_auth 不可用: %s" % (AUTH_IMPORT_ERROR,))
+    return nau_auth.AuthConfig(
+        username=(settings.get("USERNAME") or "").strip(),
+        password=(settings.get("PASSWORD") or "").strip(),
+        cas_base=(settings.get("CAS_BASE") or _CAS_DEFAULT_BASE),
+        client_id=(settings.get("OAUTH_CLIENT_ID") or _CAS_DEFAULT_CLIENT_ID),
+        oauth_callback=(settings.get("OAUTH_CALLBACK") or _CAS_DEFAULT_OAUTH_CB),
+        portal_ip=portal_ip,
+        ac_ip=(settings.get("WLAN_AC_IP") or DEFAULT_AC_IP),
+        ac_name=(settings.get("WLAN_AC_NAME") or DEFAULT_AC_NAME),
+        max_captcha_retry=int(settings.get("MAX_CAPTCHA_RETRY", 15) or 15),
+        use_proxy=bool(settings.get("CAS_USE_PROXY", False)),
+        cookie_file=(settings.get("COOKIE_FILE") or ""),
+    )
+
+def portal_login(portal_ip, local_ip, settings, bind_source=True):
+    """
+    门户登录：进程内调用 nau_auth.login(cfg, source_ip=local_ip)（需求 5+9）。
+
+    为什么不再 subprocess 调 nau_portal_login.py：
+      a) 子进程无法把 CAS 请求绑定到指定源 IP，WLAN 掉线时会从有线出口走，
+         结果在**错误的 IP** 上完成认证，本机依旧不通；
+      b) 子进程依赖部署目录里存在该脚本，部署不全时登录直接失效。
+    进程内调用同时解决这两个问题，并与 Linux 守护共用同一套认证实现。
+
+    注意：无论 bind_source 取值，都恒定传 source_ip=local_ip —— 登录必须针对
+    该 IP 完成认证（门户按来源 IP 关联会话，F1/F10）。
+    bind_source 保留只为兼容旧调用签名；默认值必须是 True，与
+    check_portal_online(bind_source=True) 保持一致，避免将来省略参数时
+    静默退化为不绑源（那正是需求 4 要根治的 bug 形态）。
+
+    返回 (ok, msg)。依赖缺失、凭据缺失、异常一律返回 (False, 明确原因)，绝不外抛。
+    """
+    if nau_auth is None:
+        return False, ("CAS 认证模块不可用（缺 nau_auth 或第三方依赖）: %s"
+                       % (AUTH_IMPORT_ERROR,))
+
+    account = (settings.get("USERNAME") or "").strip()
+    password = (settings.get("PASSWORD") or "").strip()
+    if not account or not password:
+        return False, "login aborted: NAU_USERNAME or NAU_PASSWORD not configured"
+    if not local_ip:
+        return False, "login aborted: 未取得本机源 IP，无法定向认证"
+
+    try:
+        cfg = build_auth_config(portal_ip, settings)
+    except Exception as exc:
+        return False, "构建认证配置失败: %s" % exc
+
+    try:
+        result = nau_auth.login(cfg, source_ip=local_ip)
+    except Exception as exc:
+        return False, "CAS 认证调用异常: %s" % exc
+
+    ok = bool(getattr(result, "ok", False))
+    msg = str(getattr(result, "msg", "") or "")
+    detail = getattr(result, "detail", {}) or {}
+    verified = detail.get("verified")
+    verify_reason = detail.get("verify_reason", "")
+    attempts = detail.get("attempts") or []
+
+    if ok:
+        if verified is True:
+            suffix = "门户已确认在线"
+        elif verified is False:
+            suffix = "CAS 已取票但门户判活仍为离线（%s），以探针结果为准" % verify_reason
+        else:
+            suffix = "门户判活未确认（%s）" % (verify_reason or "查询失败")
+        return True, "CAS 登录成功: %s；%s；尝试 %d 次" % (msg, suffix, len(attempts) or 1)
+
+    last_reason = ""
+    if attempts:
+        last_reason = str(attempts[-1].get("reason", ""))
+    return False, "CAS 登录失败: %s%s" % (msg, ("；末次原因: %s" % last_reason) if last_reason else "")
 
 # ==================== 核心守护进程循环 ====================
 
-def session_cleanup(adapter_key, ip, settings):
+def session_cleanup(adapter_key, current_ip, settings):
     """
-    IP 交接清理 (懒加载 session_manager, 避免与 __main__ 形成双重模块实例):
-    当本机 IP 发生过变更时, 强制下线旧 IP 在门户上的残留会话,
-    从源头杜绝"一台设备占多个在线名额"的幽灵会话。
-    任何异常只记日志, 不影响保活主流程。
-    """
-    try:
-        from session_manager import cleanup_stale_sessions
-        cleanup_stale_sessions(adapter_key, ip, settings, logger=log)
-    except Exception as e:
-        log("WARN", f"[会话交接] 清理模块加载失败, 本次跳过: {e}")
+    IP 交接清理（需求 13）：当本机 IP 发生变更时，**定向**注销旧 IP 的那一条会话。
 
+    实现全部委托 nau_core.cleanup_stale：
+      - 只对 state 文件里记录的历史 IP 逐条 logout(旧ip, 旧ip的mac)，每条独立复核；
+      - 当前 IP 永不进入注销列表（否则会把自己踢下线）；
+      - 旧 IP 的 mac 从账号在线列表里查，查不到就跳过，绝不猜测；
+      - 绝不发不带 ip+mac 的 logout —— 那种调用会注销整个账号下的全部会话（F3）。
+    任何异常只记日志，不影响保活主流程。
+    """
+    if nau_core is None:
+        log("WARN", "[会话交接] nau_core 不可用，本次定向清理跳过: %s" % (CORE_IMPORT_ERROR,))
+        return
+
+    try:
+        nau_core.cleanup_stale(
+            adapter_key,
+            current_ip,
+            state_path=settings.get("STATE_PATH", ""),
+            api_base=portal_api_base(settings),
+            account=(settings.get("USERNAME") or "").strip(),
+            enabled=bool(settings.get("ENABLE_SESSION_CLEANUP", True)),
+            recent_max=int(settings.get("RECENT_IPS_MAX", 5) or 5),
+            logger=CoreLoggerBridge(),
+        )
+    except Exception as e:
+        log("WARN", "[会话交接] 定向清理异常，本次跳过: %s" % e)
+
+def log_startup_banner(settings):
+    """输出启动横幅：网卡、门户端点、按网卡分别取到的 MAC、依赖模块状态。"""
+    log("INFO", "========================================================")
+    log("INFO", "NAU-AutoLogin Daemon started (Windows Desktop)")
+    log("INFO", "Config: ETH=%s, WLAN=%s, Profile=%s" % (
+        settings["ETH_NAME"], settings["WLAN_NAME"], settings["WLAN_PROFILE"]))
+    log("INFO", "Portal IP=%s, API=%s, AC=%s, User=%s" % (
+        settings["PORTAL_IP"], settings["PORTAL_API"],
+        settings["WLAN_AC_IP"], settings["USERNAME"]))
+    # MAC 按网卡名分别取值（F12：uuid.getnode() 在双网卡机器上会取错网卡）
+    log("INFO", "Local MAC: %s" % get_adapter_mac_overview(settings))
+    log("INFO", "AP Optimize Enabled=%s (weak_threshold=%s%%, hysteresis=%s%%)" % (
+        settings["ENABLE_AP_OPTIMIZE"], settings["WEAK_SIGNAL_THRESHOLD"],
+        settings["HYSTERESIS_MARGIN"]))
+    log("INFO", "CAS auth: use_proxy=%s, max_captcha_retry=%s, cas_base=%s" % (
+        settings["CAS_USE_PROXY"], settings["MAX_CAPTCHA_RETRY"], settings["CAS_BASE"]))
+    log("INFO", "Session cleanup=%s (state=%s, recent_max=%s)" % (
+        settings["ENABLE_SESSION_CLEANUP"], settings["STATE_PATH"],
+        settings["RECENT_IPS_MAX"]))
+    if nau_core is None:
+        log("ERROR", "nau_core 不可用，判活与会话清理将全部失败: %s" % (CORE_IMPORT_ERROR,))
+    if nau_auth is None:
+        log("ERROR", "nau_auth 不可用，自动登录将不可用: %s" % (AUTH_IMPORT_ERROR,))
+    log("INFO", "========================================================")
 
 def run_daemon():
     """主调度循环"""
@@ -1023,28 +997,22 @@ def run_daemon():
     settings = load_settings()
     _RUNTIME_SETTINGS = settings
     init_logging(settings["LOG_PATH"], settings["LOG_MAX_BYTES"], settings["LOG_BACKUP_COUNT"])
-    
+
     if not acquire_single_instance_mutex():
         log("WARN", "Another instance of NAU-AutoLogin is already running. Exiting silently.")
         sys.exit(0)
-        
-    log("INFO", "========================================================")
-    log("INFO", "NAU-AutoLogin Daemon started (Windows Desktop)")
-    log("INFO", f"Config: ETH={settings['ETH_NAME']}, WLAN={settings['WLAN_NAME']}, Profile={settings['WLAN_PROFILE']}")
-    log("INFO", f"Portal IP={settings['PORTAL_IP']}, API={settings['PORTAL_API']}, User={settings['USERNAME']}")
-    log("INFO", f"Local MAC={get_local_mac() or '(unknown)'}")
-    log("INFO", f"AP Optimize Enabled={settings['ENABLE_AP_OPTIMIZE']} (weak_threshold={settings['WEAK_SIGNAL_THRESHOLD']}%, hysteresis={settings['HYSTERESIS_MARGIN']}%)")
-    log("INFO", "========================================================")
-    
+
+    log_startup_banner(settings)
+
     check_interval = settings["CHECK_INTERVAL"]
     wired_stable_target = settings["WIRED_STABLE_CYCLES"]
     disconnect_wlan_on_wired = settings["DISCONNECT_WLAN_WHEN_WIRED_HEALTHY"]
     allow_override_other_ssid = settings["ALLOW_OVERRIDE_OTHER_SSID"]
-    
+
     wired_healthy_cycles = 0
     wired_query_err_count = 0
     backoff = check_interval
-    
+
     # AP 优选状态跟踪
     wlan_degraded_cycles = 0
     last_reassociate_time = 0
@@ -1064,40 +1032,45 @@ def run_daemon():
             wlan_profile = settings["WLAN_PROFILE"]
             portal_ip = settings["PORTAL_IP"]
             detect_url = settings["DETECT_URL"]
-            
+
             # 1. 毫秒级内存直读网卡信息
             all_adapters = get_all_adapters()
             eth_info = all_adapters.get(eth_name, {"state": "disconnected", "ip": None, "gateway": None})
             wlan_info = all_adapters.get(wlan_name, {"state": "disconnected", "ip": None, "gateway": None})
-            
+
             wired_is_healthy = False
-            
+
             # ----------------- 步骤 1: 评估有线网络 -----------------
             if eth_info["state"] == "connected" and eth_info["ip"]:
                 eth_ip = eth_info["ip"]
-                sess_state, sess, reason = check_portal_online(portal_ip, eth_ip)
-                
+                # 需求 4：判活必须绑有线源 IP
+                sess_state, sess, reason = check_portal_online(
+                    portal_ip, eth_ip, bind_source=True, settings=settings)
+
                 if sess_state == SESSION_ACTIVE:
                     wired_query_err_count = 0
                     probe_ok, probe_msg = check_external_probe(detect_url, source_ip=eth_ip)
                     if probe_ok:
                         wired_is_healthy = True
                     else:
-                        log("WARN", f"Wired portal online but external probe failed: {probe_msg}")
+                        log("WARN", "Wired portal online but external probe failed: %s" % probe_msg)
                 elif sess_state == NO_SESSION:
                     wired_query_err_count = 0
-                    log("WARN", f"Wired link is UP ({eth_ip}) but no portal session. Logging in...")
-                    ok, login_msg = portal_login(portal_ip, eth_ip, settings)
+                    log("WARN", "Wired link is UP (%s) but no portal session. Logging in..." % eth_ip)
+                    # 需求 4/5：登录同样必须针对有线 IP 完成认证
+                    ok, login_msg = portal_login(portal_ip, eth_ip, settings, bind_source=True)
                     if ok:
-                        log("INFO", f"Wired portal login success: {login_msg}")
+                        log("INFO", "Wired portal login success: %s" % login_msg)
                         probe_ok, probe_msg = check_external_probe(detect_url, source_ip=eth_ip)
                         if probe_ok:
                             wired_is_healthy = True
                     else:
-                        log("ERROR", f"Wired portal login failed: {login_msg}")
+                        log("ERROR", "Wired portal login failed: %s" % login_msg)
                 else:
+                    # QUERY_ERROR：查询失败 ≠ 掉线，前两次沿用上一状态，避免抖动触发登录
                     wired_query_err_count += 1
-                    log("WARN", f"Wired portal query transient error ({wired_query_err_count}/3): {reason}")
+                    log("WARN", "Wired portal query transient error (%d/3): %s" % (
+                        wired_query_err_count, reason))
                     if wired_query_err_count < 3 and wired_healthy_cycles > 0:
                         wired_is_healthy = True
 
@@ -1105,56 +1078,57 @@ def run_daemon():
             if wired_is_healthy:
                 wired_healthy_cycles += 1
                 backoff = check_interval
-                log("INFO", f"WIRED OK (ip={eth_info['ip']}, stable_cycles={wired_healthy_cycles}/{wired_stable_target})")
-                
-                # IP 交接清理: 有线 IP 变更后, 下线旧 IP 的残留门户会话
+                log("INFO", "WIRED OK (ip=%s, stable_cycles=%d/%d)" % (
+                    eth_info["ip"], wired_healthy_cycles, wired_stable_target))
+
+                # IP 交接清理: 有线 IP 变更后, 定向下线旧 IP 的残留门户会话
                 session_cleanup(eth_name, eth_info["ip"], settings)
-                
+
                 if disconnect_wlan_on_wired and wired_healthy_cycles >= wired_stable_target:
                     if wlan_info["state"] == "connected":
                         log("INFO", "Wired connection is stable. Disconnecting WLAN to prioritize wired.")
                         disconnect_wlan()
-                        
+
                         time.sleep(1)
                         rollback_probe_ok, rollback_msg = check_external_probe(detect_url, timeout=5)
                         if not rollback_probe_ok:
-                            log("ERROR", f"Post-disconnect probe failed ({rollback_msg})! Instant rolling back WLAN...")
+                            log("ERROR", "Post-disconnect probe failed (%s)! Instant rolling back WLAN..." % rollback_msg)
                             connect_wlan(wlan_profile)
                             wired_healthy_cycles = 0
             else:
                 if wired_healthy_cycles > 0:
                     log("WARN", "Wired connection down or degraded. Resetting stable cycles.")
                 wired_healthy_cycles = 0
-                
+
                 # ----------------- 步骤 3: 调度与保活无线网络 -----------------
                 wlan_detail = get_wlan_detail()
                 curr_ssid = wlan_detail.get("ssid")
-                
+
                 # 尊重用户手动连接的其他可用网络
                 if wlan_detail["connected"] and curr_ssid and curr_ssid != wlan_profile and not allow_override_other_ssid:
                     other_ok, other_msg = check_external_probe(detect_url, timeout=6)
                     if other_ok:
-                        log("INFO", f"Connected to user alternative WiFi '{curr_ssid}' with internet. Respecting user connection.")
+                        log("INFO", "Connected to user alternative WiFi '%s' with internet. Respecting user connection." % curr_ssid)
                         backoff = check_interval
                         time.sleep(backoff)
                         continue
                     else:
-                        log("WARN", f"Alternative WiFi '{curr_ssid}' has no internet. Falling back to '{wlan_profile}'...")
+                        log("WARN", "Alternative WiFi '%s' has no internet. Falling back to '%s'..." % (
+                            curr_ssid, wlan_profile))
 
                 # 若未连接目标校园网，执行连接
                 if not wlan_detail["connected"] or curr_ssid != wlan_profile:
-                    # 2026-12-01 修复：原逻辑只要有线不健康就打 "Wired is down"，
-                    # 但此处进入条件是「WLAN 未连 i-NAU」，与有线是否真断无关，
-                    # 会误导排查方向。改为按实际状态区分。
+                    # 进入条件是「WLAN 未连 i-NAU」，与有线是否真断无关，
+                    # 这里按实际状态区分原因，避免误导排查方向。
                     if eth_info["state"] != "connected" or not eth_info.get("ip"):
                         reason_msg = "有线链路确实断开"
                     elif not wired_is_healthy:
-                        reason_msg = f"有线在线但门户校验未通过 (ip={eth_info.get('ip')})"
+                        reason_msg = "有线在线但门户校验未通过 (ip=%s)" % eth_info.get("ip")
                     elif not wlan_detail["connected"]:
                         reason_msg = "WLAN 未连接（有线正常，此为无线补位）"
                     else:
-                        reason_msg = f"WLAN 当前连的是 '{curr_ssid}'，非目标 '{wlan_profile}'"
-                    log("WARN", f"{reason_msg}. Connecting to wireless profile '{wlan_profile}'...")
+                        reason_msg = "WLAN 当前连的是 '%s'，非目标 '%s'" % (curr_ssid, wlan_profile)
+                    log("WARN", "%s. Connecting to wireless profile '%s'..." % (reason_msg, wlan_profile))
                     connect_wlan(wlan_profile)
                     for _ in range(5):
                         time.sleep(2)
@@ -1162,45 +1136,48 @@ def run_daemon():
                         wlan_info = all_adapters.get(wlan_name, {"state": "disconnected", "ip": None, "gateway": None})
                         if wlan_info["state"] == "connected" and wlan_info["ip"]:
                             break
-                            
+
                 # 无线 IP 与门户登录保活
                 if wlan_info["state"] == "connected" and wlan_info["ip"]:
                     wlan_ip = wlan_info["ip"]
-                    sess_state, sess, reason = check_portal_online(portal_ip, wlan_ip, bind_source=False)
+                    # 需求 4：WLAN 判活必须绑 WLAN 源 IP（本次修复的核心 bug）
+                    sess_state, sess, reason = check_portal_online(
+                        portal_ip, wlan_ip, bind_source=True, settings=settings)
                     wlan_online = False
-                    
+
                     if sess_state == SESSION_ACTIVE:
-                        probe_ok, probe_msg = check_external_probe(detect_url)
+                        probe_ok, probe_msg = check_external_probe(detect_url, source_ip=wlan_ip)
                         if probe_ok:
-                            log("INFO", f"WLAN OK (ip={wlan_ip})")
+                            log("INFO", "WLAN OK (ip=%s)" % wlan_ip)
                             wlan_online = True
                             backoff = check_interval
                         else:
-                            log("WARN", f"WLAN portal online but probe failed: {probe_msg}")
+                            log("WARN", "WLAN portal online but probe failed: %s" % probe_msg)
                     elif sess_state == NO_SESSION:
-                        log("WARN", f"WLAN is UP ({wlan_ip}) but not logged in. Logging in...")
-                        ok, login_msg = portal_login(portal_ip, wlan_ip, settings, bind_source=False)
+                        log("WARN", "WLAN is UP (%s) but not logged in. Logging in..." % wlan_ip)
+                        ok, login_msg = portal_login(portal_ip, wlan_ip, settings, bind_source=True)
                         if ok:
-                            log("INFO", f"WLAN portal login success: {login_msg}")
-                            probe_ok, probe_msg = check_external_probe(detect_url)
+                            log("INFO", "WLAN portal login success: %s" % login_msg)
+                            probe_ok, probe_msg = check_external_probe(detect_url, source_ip=wlan_ip)
                             if probe_ok:
                                 wlan_online = True
                             backoff = check_interval
                         else:
-                            log("ERROR", f"WLAN portal login failed: {login_msg}")
+                            log("ERROR", "WLAN portal login failed: %s" % login_msg)
                             backoff = min(backoff * 2, 300)
                     else:
-                        log("WARN", f"WLAN portal query transient error: {reason}")
-                        # 回退：若查询门户会话出错且外网探测不通，主动尝试一次登录
-                        probe_ok, _ = check_external_probe(detect_url, timeout=3)
+                        # QUERY_ERROR：查询失败不等于掉线。只有外网探针也失败，
+                        # 才说明链路确实不通，此时主动尝试一次登录作为恢复手段。
+                        log("WARN", "WLAN portal query transient error: %s" % reason)
+                        probe_ok, _ = check_external_probe(detect_url, source_ip=wlan_ip, timeout=3)
                         if not probe_ok:
                             log("INFO", "External probe failed after portal error. Attempting login as recovery...")
-                            ok, login_msg = portal_login(portal_ip, wlan_ip, settings, bind_source=False)
+                            ok, login_msg = portal_login(portal_ip, wlan_ip, settings, bind_source=True)
                             if ok:
-                                log("INFO", f"Recovery portal login success: {login_msg}")
+                                log("INFO", "Recovery portal login success: %s" % login_msg)
                                 backoff = check_interval
 
-                    # IP 交接清理: 无线 IP 变更后, 第一时间下线旧 IP 的残留门户会话
+                    # IP 交接清理: 无线 IP 变更后, 定向下线旧 IP 的残留门户会话
                     if wlan_online:
                         session_cleanup(wlan_name, wlan_ip, settings)
 
@@ -1212,49 +1189,55 @@ def run_daemon():
                         curr_ch = wlan_status["channel"]
                         gw_ip = wlan_info.get("gateway")
                         gw_rtt = measure_gateway_rtt(gw_ip)
-                        
+
                         weak_thresh = settings["WEAK_SIGNAL_THRESHOLD"]
                         high_rtt_thresh = settings["HIGH_RTT_THRESHOLD_MS"]
-                        
+
                         is_degraded = (curr_sig > 0 and curr_sig <= weak_thresh) or (gw_rtt is not None and gw_rtt >= high_rtt_thresh)
                         if is_degraded:
                             wlan_degraded_cycles += 1
-                            log("WARN", f"WLAN quality degraded ({wlan_degraded_cycles}/{settings['DEBOUNCE_CYCLES']}): Signal={curr_sig}% (ch{curr_ch}), Gateway RTT={gw_rtt}ms")
+                            log("WARN", "WLAN quality degraded (%d/%d): Signal=%s%% (ch%s), Gateway RTT=%sms" % (
+                                wlan_degraded_cycles, settings["DEBOUNCE_CYCLES"], curr_sig, curr_ch, gw_rtt))
                         else:
                             wlan_degraded_cycles = 0
-                            
+
                         if wlan_degraded_cycles >= settings["DEBOUNCE_CYCLES"]:
                             now = time.time()
                             cooldown = settings["COOLDOWN_SECONDS"]
                             max_daily = settings["MAX_DAILY_REASSOCIATIONS"]
-                            
+
                             if (now - last_reassociate_time >= cooldown) and (daily_reassociate_count < max_daily):
-                                log("INFO", f"Scanning AP topology for SSID '{wlan_profile}'...")
+                                log("INFO", "Scanning AP topology for SSID '%s'..." % wlan_profile)
                                 candidates = scan_candidate_aps(wlan_profile)
                                 best_cand = candidates[0] if candidates else None
-                                
+
                                 if best_cand and (best_cand["signal"] >= curr_sig + settings["HYSTERESIS_MARGIN"]):
-                                    log("INFO", f"AP Optimization triggered: current [{curr_bssid}] (ch{curr_ch}, {curr_sig}%) -> better [{best_cand['bssid']}] (ch{best_cand['channel']}, {best_cand['signal']}%)")
+                                    log("INFO", "AP Optimization triggered: current [%s] (ch%s, %s%%) -> better [%s] (ch%s, %s%%)" % (
+                                        curr_bssid, curr_ch, curr_sig,
+                                        best_cand['bssid'], best_cand['channel'], best_cand['signal']))
                                     trigger_ap_reassociate(wlan_profile)
                                     last_reassociate_time = now
                                     daily_reassociate_count += 1
                                     wlan_degraded_cycles = 0
-                                    
-                                    # 重选后等待网络稳定并复核
+
+                                    # 重选后等待网络稳定并复核（复核与重登均绑新 WLAN 源 IP）
                                     time.sleep(3)
                                     new_adapters = get_all_adapters()
                                     new_wlan_ip = (new_adapters.get(wlan_name) or {}).get("ip")
                                     if new_wlan_ip:
-                                        p_state, _, _ = check_portal_online(portal_ip, new_wlan_ip)
+                                        p_state, _, _ = check_portal_online(
+                                            portal_ip, new_wlan_ip, bind_source=True, settings=settings)
                                         if p_state != SESSION_ACTIVE:
-                                            log("INFO", f"Portal session expired after AP re-association. Re-authenticating {new_wlan_ip}...")
-                                            portal_login(portal_ip, new_wlan_ip, settings)
-                                    # AP 重选后立即做 IP 交接清理 (旧 IP 残留会话第一时间下线)
-                                    session_cleanup(wlan_name, new_wlan_ip, settings)
+                                            log("INFO", "Portal session expired after AP re-association. Re-authenticating %s..." % new_wlan_ip)
+                                            portal_login(portal_ip, new_wlan_ip, settings, bind_source=True)
+                                        # AP 重选后立即做 IP 交接清理 (旧 IP 残留会话定向下线)
+                                        session_cleanup(wlan_name, new_wlan_ip, settings)
                                     new_status = get_wlan_detail()
-                                    log("INFO", f"AP Optimization finished: now on [{new_status['bssid']}] ch{new_status['channel']}, Signal={new_status['signal']}%, Rate={new_status['rx_rate']}/{new_status['tx_rate']} Mbps")
+                                    log("INFO", "AP Optimization finished: now on [%s] ch%s, Signal=%s%%, Rate=%s/%s Mbps" % (
+                                        new_status['bssid'], new_status['channel'], new_status['signal'],
+                                        new_status['rx_rate'], new_status['tx_rate']))
                                 else:
-                                    log("INFO", f"Scan complete. No candidate meets hysteresis margin (+{settings['HYSTERESIS_MARGIN']}%). Retaining current AP.")
+                                    log("INFO", "Scan complete. No candidate meets hysteresis margin (+%s%%). Retaining current AP." % settings["HYSTERESIS_MARGIN"])
                                     wlan_degraded_cycles = 0 # 重置计数，避免每个周期连续扫描
                             else:
                                 log("DEBUG", "AP optimization triggered but cooldown is active or daily limit reached.")
@@ -1263,9 +1246,9 @@ def run_daemon():
                     backoff = 5
 
         except Exception as exc:
-            log("ERROR", f"Daemon main loop exception: {exc}")
+            log("ERROR", "Daemon main loop exception: %s" % exc)
             backoff = min(max(backoff, check_interval) * 2, 300)
-            
+
         time.sleep(backoff)
 
 if __name__ == "__main__":

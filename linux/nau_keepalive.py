@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-南京审计大学校园网门户保活守护 (Linux 最小实现, 纯标准库)
+南京审计大学校园网门户保活守护 (Linux, 树莓派单无线链路)
 Project: NAU-AutoLogin
 Location: linux/nau_keepalive.py
 
 场景: 树莓派 dc-pi 等单 wlan0 链路设备 (SSID i-NAU)。双网卡切换、AP 优选、
 Win32 单实例互斥体均为 Windows 场景专属, 此处不涉及; 单实例由 systemd 保证。
 
-职责链 (对齐 issue#1 最小可用范围):
-  探测外网 (204 探针超时/被门户 302 劫持 => 判定掉线) -> 门户登录
+职责链:
+  探测外网 (204 探针超时/被门户劫持 => 视为疑似掉线)
+  -> 用 online_list 复核 (探针失败不代表掉线, 可能是上游劣化)
+  -> 确认不在线才登录
   -> 成功后按 check_interval 周期保活; 被踢下线后一个周期内自动重登。
 
-认证后端 (auth_type, 2026-11 网络改造后南审切换为 Dr.COM 哆点):
-  drcom  -- Dr.COM 4.x Portal: POST /drcom/login, 表单 DDDDD/upass/v4ip;
-            成功页 Dr.COMWebLoginID_3.htm, 失败页 _2.htm; 重复登录含 "clientip online"
-  legacy -- 旧自服务门户 POST /api/portal/v1/login (reply_code=0 成功), 保留兼容
-  未显式配置时按"探测门户首页指纹"自动选择 (Dr.COM 特征: DrcomServer1.0 / 1.htm~3.htm)。
+分层约定 (2026-12 重构, 见 docs/FIX_SPEC_2026-12.md):
+  nau_core.py  平台无关核心层: HTTP / 门户协议 / 判活 / 单条会话注销 / MAC·IPv6 解析
+  nau_auth.py  唯一认证实现 (CAS OAuth, 含验证码 OCR 与绑源 IP)
+  本文件只保留 Linux 专属职责: 链路探测 (wlan 是否关联到门户) 与外网探针。
 
-复用: session_manager.PortalSessionManager (登录后核验在线列表) 与其最小
-HTTP 层 (与 nau_autologin.http_request 同语义, 自动绕过系统代理)。
+认证只有一条路: nau_auth.login(cfg, source_ip=local_ip)。
+明文表单登录 (Dr.COM 哆点表单提交与旧自服务接口) 已彻底移除 (需求 9):
+门户已切换为 CAS 统一身份认证, 两平台共用同一套认证与判活实现 (需求 5)。
 
-配置: config.ini 仅含 portal_ip / check_interval / detect_url;
+日志字面量 "外网连通" 与 "门户登录成功" 被 deploy.yml 的 health_marker 与
+install.sh 的健康检查 grep 消费, 修改会导致安装流程判定失败, 不得改动。
+
+配置: config.ini 的 [portal] 段 (portal_ip / detect_url / detect_url_v6 /
+check_interval) 与 [cas] 段 (use_proxy / max_captcha_retry);
 凭据走 .env (NAU_USERNAME / NAU_PASSWORD, 与根目录 .env.example 字段对齐)。
 日志: stdout -> journald (systemd 接管, 轮转交给 journald, 不自建文件日志)。
 
@@ -32,42 +38,61 @@ HTTP 层 (与 nau_autologin.http_request 同语义, 自动绕过系统代理)。
 
 import sys
 import os
-import json
 import time
 import enum
 import socket
 import argparse
 import configparser
 import http.client
-import urllib.parse
 import urllib.request
 import urllib.error
 from pathlib import Path
-from typing import Final, Sequence
+from typing import Final
 from dataclasses import dataclass
 from datetime import datetime
 
-# session_manager 位于仓库根目录; 兼容两种落位: 仓库内 linux/ 子目录运行,
-# 或安装后与本文件同目录的平铺布局。
+# nau_core / nau_auth 位于仓库根目录; 兼容两种落位: 仓库内 linux/ 子目录运行,
+# 或安装后与 linux/ 同级的平铺布局。两种布局都把仓库根加进 sys.path。
 _HERE = Path(__file__).resolve().parent
 for _p in (_HERE.parent, _HERE):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from session_manager import PortalSessionManager, PortalAPIError, SessionInfo, http_request  # noqa: E402
+# 并行开发期核心模块可能短暂缺失: import 失败只记录原因, 由调用点给出明确错误,
+# 绝不在本文件内自带任何替代实现 (认证与判活必须全项目单点)。
+try:
+    import nau_core
+    CORE_IMPORT_ERROR = None
+except ImportError as _core_exc:
+    nau_core = None
+    CORE_IMPORT_ERROR = _core_exc
 
-DEFAULT_PORTAL_IP: Final = "10.255.252.12"
-DEFAULT_AUTH_TYPE: Final = "auto"     # auto | drcom | legacy
-DRCOM_LOGIN_PATH: Final = "/drcom/login"
-DRCOM_PROBE_MARKERS: Final = ("DrcomServer", "哆点", "eportal")
+try:
+    import nau_auth
+    AUTH_IMPORT_ERROR = None
+except ImportError as _auth_exc:
+    nau_auth = None
+    AUTH_IMPORT_ERROR = _auth_exc
+
+# 门户端点默认值与 nau_core 契约保持一致; 核心层缺失时用同值兜底, 保持配置可解析
+DEFAULT_PORTAL_IP: Final = getattr(nau_core, "DEFAULT_PORTAL_IP", "10.255.252.12")
+DEFAULT_PORTAL_API: Final = getattr(
+    nau_core, "DEFAULT_PORTAL_API", "http://10.255.252.12:803/eportal/portal/")
+DEFAULT_AC_IP: Final = getattr(nau_core, "DEFAULT_AC_IP", "10.255.255.22")
+DEFAULT_AC_NAME: Final = getattr(nau_core, "DEFAULT_AC_NAME", "bras")
+
 DEFAULT_DETECT_URL: Final = "http://connect.rom.miui.com/generate_204"
 # 2026-11-19 实测: IPv4 上游出现 12%~14% 丢包、200ms+ RTT, 而 IPv6 0 丢包 16ms。
 # v4 探针失败时补测 v6, 避免把"v4 路径劣化"误判成"断网"从而触发多余登录。
 DEFAULT_DETECT_URL_V6: Final = "http://cp.cloudflare.com/generate_204"
+# 传输层异常元组: 探针与判活的"网络失败"必须被显式捕获并转成可读原因,
+# 绝不能让 nau_core.TransportError 逃逸成周期异常。nau_core 缺失时退化为内置异常类。
+_TRANSPORT_ERRORS: Final = ((nau_core.TransportError,) if nau_core is not None else ()) + (
+    urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError)
+
 DEFAULT_CHECK_INTERVAL: Final = 30
 MIN_CHECK_INTERVAL: Final = 5
 MAX_BACKOFF_SECONDS: Final = 300
-LOGIN_TIMEOUT: Final = 8
 PROBE_TIMEOUT: Final = 8
 HEARTBEAT_EVERY: Final = 20  # 保活稳态下每隔多少周期输出一次心跳日志 (避免刷屏 journal)
 
@@ -78,17 +103,11 @@ class MissingCredentialError(RuntimeError):
 
 class CycleResult(enum.Enum):
     """单轮保活结果"""
-    ONLINE = "online"            # 外网探测通过, 链路健康
+    ONLINE = "online"            # 外网探测通过 (或门户确认在线), 链路健康
     LOGIN_OK = "login_ok"        # 本轮触发了登录且成功
-    ALREADY_ONLINE = "already_online"  # 门户提示该 IP 已在线 (等价健康)
+    ALREADY_ONLINE = "already_online"  # 门户侧本就在线, 无需登录 (等价健康)
     LOGIN_FAIL = "login_fail"    # 触发登录但失败
     NO_LINK = "no_link"          # 无到门户的路由 (wlan 未连上/链路未就绪)
-
-
-class AuthType(enum.Enum):
-    """认证后端类型 (drcom = 哆点 4.x, legacy = 旧自服务门户)"""
-    DRCOM = "drcom"
-    LEGACY = "legacy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,12 +116,14 @@ class Settings:
     portal_ip: str
     check_interval: int
     detect_url: str
-    domain: str
     username: str
     password: str
-    auth_type: str = DEFAULT_AUTH_TYPE
-    portal_port: int = 80
+    portal_api: str = DEFAULT_PORTAL_API
     detect_url_v6: str = DEFAULT_DETECT_URL_V6
+    # 需求 1: 默认关闭代理 (本机 Clash 监听 127.0.0.1:7890, 内网门户不应走代理)
+    use_proxy: bool = False
+    # 需求 2: 验证码重试上限 (每次重试都重取 execution/salt, 见 nau_auth)
+    max_captcha_retry: int = 15
 
 
 def log(level, msg):
@@ -117,6 +138,17 @@ def _strip_env_value(raw):
     if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("\"", "'"):
         return raw[1:-1]
     return raw.split("#", 1)[0].strip()
+
+
+def _parse_bool(raw, default=False):
+    """解析布尔串: 1/true/yes/on 为真, 0/false/no/off 为假, 其余回落默认值。
+    与 nau_auth 对 NAU_USE_PROXY 的解析规则保持一致, 避免两处结论打架。"""
+    token = str(raw or "").strip().lower()
+    if token in ("1", "true", "yes", "on"):
+        return True
+    if token in ("0", "false", "no", "off"):
+        return False
+    return default
 
 
 def load_env():
@@ -139,25 +171,45 @@ def load_env():
 
 
 def load_settings(config_path=None):
-    """config.ini ([portal]) + 环境变量 -> Settings; 缺凭据抛 MissingCredentialError"""
+    """config.ini ([portal] + [cas]) + 环境变量 -> Settings; 缺凭据抛 MissingCredentialError。
+
+    环境变量 NAU_PORTAL_IP / NAU_DETECT_URL / NAU_DETECT_URL_V6 / NAU_USE_PROXY 可覆盖配置,
+    便于 install.sh 与临时排障时不改配置文件。
+    """
     load_env()
     cfg = configparser.ConfigParser()
+    # 兼容 str 传入 (手动调用/单元测试), 内部统一用 Path
+    if config_path is not None and not isinstance(config_path, Path):
+        config_path = Path(config_path)
     paths = [config_path] if config_path else [
         _HERE / "config.ini", Path.home() / ".nau-autologin" / "config.ini"]
     for path in paths:
         if path is not None and path.is_file():
             cfg.read(path, encoding="utf-8")
             break
-    portal_ip = (cfg.get("portal", "portal_ip", fallback="")
-                 or os.environ.get("NAU_PORTAL_IP", "")).strip() or DEFAULT_PORTAL_IP
-    detect_url = (cfg.get("portal", "detect_url", fallback="")
-                  or os.environ.get("NAU_DETECT_URL", "")).strip() or DEFAULT_DETECT_URL
-    detect_url_v6 = (cfg.get("portal", "detect_url_v6", fallback="")
-                     or os.environ.get("NAU_DETECT_URL_V6", "")).strip() or DEFAULT_DETECT_URL_V6
+
+    portal_ip = (os.environ.get("NAU_PORTAL_IP", "").strip()
+                 or cfg.get("portal", "portal_ip", fallback="").strip()
+                 or DEFAULT_PORTAL_IP)
+    portal_api = (os.environ.get("NAU_PORTAL_API", "").strip()
+                  or cfg.get("portal", "portal_api", fallback="").strip()
+                  or DEFAULT_PORTAL_API)
+    detect_url = (os.environ.get("NAU_DETECT_URL", "").strip()
+                  or cfg.get("portal", "detect_url", fallback="").strip()
+                  or DEFAULT_DETECT_URL)
+    detect_url_v6 = (os.environ.get("NAU_DETECT_URL_V6", "").strip()
+                     or cfg.get("portal", "detect_url_v6", fallback="").strip()
+                     or DEFAULT_DETECT_URL_V6)
     interval = cfg.getint("portal", "check_interval", fallback=DEFAULT_CHECK_INTERVAL)
-    auth_type = (cfg.get("portal", "auth_type", fallback="")
-                 or os.environ.get("NAU_AUTH_TYPE", "")).strip().lower() or DEFAULT_AUTH_TYPE
-    portal_port = cfg.getint("portal", "portal_port", fallback=80)
+
+    # NAU_USE_PROXY 环境变量优先, 否则读 [cas] use_proxy (需求 1)
+    use_proxy = _parse_bool(
+        os.environ.get("NAU_USE_PROXY", ""),
+        cfg.getboolean("cas", "use_proxy", fallback=False))
+    max_captcha_retry = cfg.getint("cas", "max_captcha_retry", fallback=15)
+    if max_captcha_retry < 1:
+        max_captcha_retry = 15
+
     username = os.environ.get("NAU_USERNAME", "").strip()
     password = os.environ.get("NAU_PASSWORD", "").strip()
     if not username or not password:
@@ -165,28 +217,36 @@ def load_settings(config_path=None):
             "NAU_USERNAME / NAU_PASSWORD 未配置: 请复制 .env.example 为 .env 填写学号密码")
     return Settings(
         portal_ip=portal_ip,
-        detect_url=detect_url,
-        detect_url_v6=detect_url_v6,
         check_interval=max(MIN_CHECK_INTERVAL, interval),  # 防配置手误造成请求风暴
-        domain=os.environ.get("NAU_DOMAIN", "default").strip() or "default",
+        detect_url=detect_url,
         username=username,
         password=password,
-        auth_type=auth_type,
-        portal_port=portal_port,
+        portal_api=portal_api,
+        detect_url_v6=detect_url_v6,
+        use_proxy=use_proxy,
+        max_captcha_retry=max_captcha_retry,
     )
 
 
-# ==================== 探测 / 登录 / 核验 ====================
+# ==================== 链路探测 / 外网探针 / 认证 / 核验 ====================
+# 平台差异只允许出现在这一段: 本机出口 IP 探测、外网探针 (含 IPv6 补测)。
+# 判活一律走 nau_core.is_online, 认证一律走 nau_auth.login。
 
 def detect_local_ip(portal_ip):
-    """UDP connect 探测到门户的本机出口 IP (不发包); 无路由返回 None"""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect((portal_ip, 9))
-            return sock.getsockname()[0]
-    except OSError as e:
-        log("WARN", f"获取本机出口 IP 失败 (wlan 未连上或无路由): {e}")
+    """UDP connect 探测到门户的本机出口 IP (不发包); 无路由返回 None。
+    委托 nau_core.local_ip_for, 与 Windows 守护共用同一套实现。"""
+    if nau_core is None:
+        log("ERROR", f"nau_core 不可用, 无法探测本机出口 IP: {CORE_IMPORT_ERROR}")
         return None
+    try:
+        local_ip = nau_core.local_ip_for(portal_ip)
+    except Exception as e:  # 任何异常都按"无链路"处理, 绝不能打断守护
+        log("WARN", f"获取本机出口 IP 失败: {e}")
+        return None
+    if not local_ip:
+        log("WARN", "获取本机出口 IP 失败 (wlan 未连上或无到门户的路由)")
+        return None
+    return local_ip
 
 
 def _ipv6_opener():
@@ -209,26 +269,38 @@ def _ipv6_opener():
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _V6HTTPHandler())
 
 
-def probe_internet(detect_url, portal_ip, timeout=PROBE_TIMEOUT, detect_url_v6=""):
-    """外网连通探测 (带重定向拦截): 204=通; 200 且正文无门户特征=通; 302/超时=掉线。
+def probe_internet(detect_url, portal_ip, *, timeout=PROBE_TIMEOUT,
+                   detect_url_v6="", source_ip=None):
+    """外网连通探测 (带重定向拦截): 204=通; 200 且正文无门户特征=通; 302/超时=不通。
     v4 优先; v4 失败且配置了 v6 探针时补测一次 IPv6。
     2026-11-19 实测 v4 上游 12%~14% 丢包而 v6 0 丢包, 单测 v4 会把
-    路径劣化误判成掉线, 触发多余的门户登录。"""
+    路径劣化误判成掉线, 触发多余的门户登录。
+
+    返回 (ok, reason)。探针失败只是"疑似掉线", 调用方必须再用 online_list 复核。
+    """
     def _once(url, force_v6):
         try:
             if force_v6:
                 req = urllib.request.Request(url, headers={"User-Agent": "NAU-AutoLogin/2.0"})
                 with _ipv6_opener().open(req, timeout=timeout) as resp:
-                    status, body = resp.getcode(), resp.read().decode("utf-8", errors="replace")
+                    status = resp.getcode()
+                    body = resp.read().decode("utf-8", errors="replace")
+                    final_url = resp.geturl()
+            elif nau_core is not None:
+                status, body, final_url = nau_core.http_get(
+                    url, source_ip=source_ip, timeout=timeout)
             else:
-                status, body, _ = http_request(url, timeout=timeout, allow_redirects=False)
+                return False, f"nau_core 不可用, 无法探测: {CORE_IMPORT_ERROR}"
         except urllib.error.HTTPError as e:
             return False, f"HTTP {e.code} (302 劫持到门户?)"
-        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as e:
+        except _TRANSPORT_ERRORS as e:
+            # 覆盖 nau_core.TransportError (核心层的统一网络失败异常) 与内置 urllib/socket 异常
             return False, f"探测不可达: {e}"
         if status == 204:
             return True, "probe 204 OK"
-        if status == 200 and portal_ip not in body and "portal" not in body.lower():
+        # 正文与跳转终址都参与判定: 门户劫持既可能表现为 302, 也可能落到 200 的登录页
+        haystack = f"{body} {final_url or ''}".lower()
+        if status == 200 and portal_ip not in haystack and "portal" not in haystack:
             return True, "probe 200 OK"
         return False, f"captive portal 页面特征 (HTTP {status})"
 
@@ -241,144 +313,127 @@ def probe_internet(detect_url, portal_ip, timeout=PROBE_TIMEOUT, detect_url_v6="
     return False, f"{reason}; IPv6 亦不通 [{reason6}]"
 
 
-def detect_auth_type(portal_ip, configured=DEFAULT_AUTH_TYPE, portal_port=80):
-    """确定认证后端: 显式配置优先; auto 时按门户首页指纹探测。
-    Dr.COM 的特征是 1.htm/3.htm 页面族与 'Dr.COMWebLoginID' 标记 (正文),
-    Server 头 DrcomServer1.0 仅作补充判断。"""
-    if configured in (AuthType.DRCOM.value, AuthType.LEGACY.value):
-        return AuthType(configured)
-    base = _portal_base(portal_ip, portal_port)
+def build_auth_config(settings, portal_ip=None):
+    """把 Settings 组装成 nau_auth.AuthConfig。
+    portal_ip 显式传入时以传入值为准 (守护按实际出口 IP 认证)。"""
+    if nau_auth is None:
+        raise RuntimeError(f"nau_auth 不可用: {AUTH_IMPORT_ERROR}")
+    return nau_auth.AuthConfig(
+        username=settings.username,
+        password=settings.password,
+        portal_ip=portal_ip or settings.portal_ip,
+        ac_ip=DEFAULT_AC_IP,
+        ac_name=DEFAULT_AC_NAME,
+        max_captcha_retry=settings.max_captcha_retry,
+        use_proxy=settings.use_proxy,
+    )
+
+
+def portal_login(settings, local_ip):
+    """门户登录唯一入口: 进程内调用 nau_auth.login(cfg, source_ip=local_ip)。
+
+    source_ip 必须传 local_ip: 认证要在本机这个 IP 上完成 (门户按来源 IP 关联会话)。
+    返回 (ok, msg, already_online)。任何异常一律转成 (False, 原因, False), 不外抛。
+    """
+    if nau_auth is None:
+        return False, f"CAS 认证模块不可用 (缺 nau_auth 或第三方依赖): {AUTH_IMPORT_ERROR}", False
+    if not local_ip:
+        return False, "未取得本机源 IP, 无法定向认证", False
     try:
-        _, body, _ = http_request(f"{base}/", timeout=5)
-    except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError):
-        # 首页探测失败时不臆断, 交给登录阶段按响应特征判定
-        return AuthType.DRCOM
-    if any(marker in body for marker in DRCOM_PROBE_MARKERS):
-        return AuthType.DRCOM
-    return AuthType.LEGACY
-
-
-def _portal_base(portal_ip, portal_port=80):
-    """门户基址; 默认 80 端口时不带冒号, 保持 URL 可读"""
-    return f"http://{portal_ip}" if portal_port == 80 else f"http://{portal_ip}:{portal_port}"
-
-
-def _drcom_status(portal_ip, portal_port=80):
-    """Dr.COM 3.htm 认证成功页特征: Gno=03 / Dr.COMWebLoginID_3.htm。
-    返回 (online, detail)。页面不可达视为未知, 交由 204 探针判断。"""
+        cfg = build_auth_config(settings)
+    except Exception as e:
+        return False, f"构建认证配置失败: {e}", False
     try:
-        _, body, _ = http_request(f"{_portal_base(portal_ip, portal_port)}/3.htm", timeout=5)
-    except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as e:
-        return None, f"3.htm 不可达: {e}"
-    if "Dr.COMWebLoginID_3" in body or "Gno=03" in body:
-        return True, "Dr.COM 认证成功页 (3.htm)"
-    return False, "Dr.COM 未认证"
+        result = nau_auth.login(cfg, source_ip=local_ip)
+    except Exception as e:  # nau_auth.login 自身已兜底, 这里再兜一层保证守护存活
+        return False, f"CAS 认证调用异常: {e}", False
 
+    ok = bool(getattr(result, "ok", False))
+    msg = str(getattr(result, "msg", "") or "")
+    detail = getattr(result, "detail", {}) or {}
+    verified = detail.get("verified")
+    verify_reason = detail.get("verify_reason", "")
+    attempts = detail.get("attempts") or []
 
-def _drcom_login(settings):
-    """POST /drcom/login (移植自门户 JS: DDDDD/upass/0MKKey/v4ip)。
-    成功/失败以返回的 Dr.COMWebLoginID_3.htm / _2.htm 判定;
-    'clientip online' 表示该出口 IP 已有会话, 视为已在线。返回 (ok, msg, already)。"""
-    v4ip = detect_local_ip(settings.portal_ip) or ""
-    base = _portal_base(settings.portal_ip, settings.portal_port)
-    url = f"{base}{DRCOM_LOGIN_PATH}"
-    payload = {
-        "DDDDD": settings.username,
-        "upass": settings.password,
-        "0MKKey": "123456",
-        "R1": "0", "R2": "", "R3": "0", "R6": "0", "para": "00",
-        "v4ip": v4ip, "v6ip": "", "terminal_type": "1", "lang": "zh",
-    }
-    # 必须 form-urlencode: http_request 对 dict 会走 JSON 编码, Dr.COM 不认
-    body = urllib.parse.urlencode(payload)
-    try:
-        _, body, _ = http_request(url, data=body, timeout=LOGIN_TIMEOUT,
-                                  headers={"Content-Type": "application/x-www-form-urlencoded",
-                                           "Referer": f"{base}/0.htm"})
-    except (urllib.error.URLError, http.client.HTTPException, OSError,
-            TimeoutError, ValueError) as e:
-        return False, f"login request error: {e}", False
-    text = body if isinstance(body, str) else body.decode("gbk", "replace")
-    if "clientip online" in text:
-        return True, f"出口 IP {v4ip or '?'} 已在线 (clientip online), 无需重复登录", True
-    if "Dr.COMWebLoginID_3" in text:
-        return True, f"Dr.COM login success (v4ip={v4ip})", False
-    msga = ""
-    marker = "msga='"
-    if marker in text:
-        msga = text.split(marker, 1)[1].split("'", 1)[0]
-    if msga:
-        return False, f"Dr.COM login rejected: {msga}", False
-    return False, "Dr.COM login rejected (无 3.htm 成功标志)", False
+    if ok:
+        # already = 一次验证码都没提交就拿票且门户已确认在线 => 本来就在线, 不是本轮登录的功劳
+        already = verified is True and not attempts
+        if verified is True:
+            return True, f"{msg}; 门户 online_list 已确认在线", already
+        if verified is False:
+            return True, f"{msg}; CAS 已取票但门户判活仍为离线 ({verify_reason})", False
+        return True, f"{msg}; 门户判活未确认 ({verify_reason or '查询失败'})", False
 
-
-def _legacy_login(settings):
-    """旧自服务门户 POST /api/portal/v1/login (reply_code=0 成功)。返回 (ok, msg, already)。"""
-    url = f"http://{settings.portal_ip}/api/portal/v1/login"
-    payload = {
-        "domain": settings.domain,
-        "username": settings.username,
-        "password": settings.password,
-    }
-    try:
-        _, body, _ = http_request(url, data=payload, timeout=LOGIN_TIMEOUT)
-        resp = json.loads(body)
-    except (urllib.error.URLError, http.client.HTTPException, OSError,
-            TimeoutError, json.JSONDecodeError, ValueError) as e:
-        return False, f"login request error: {e}", False
-    rc = resp.get("reply_code")
-    if rc == 0:
-        user = (resp.get("results") or {}).get("username") or settings.username
-        return True, f"login success (reply_code=0, user={user})", False
-    msg = resp.get("reply_msg") or ""
-    already = "已在线" in msg or "online" in msg.lower()
-    return False, f"login rejected (reply_code={rc}, msg={msg})", already
-
-
-def portal_login(settings):
-    """门户登录统一入口, 按 auth_type 分发。单链路无需绑定源 IP, 门户按来源 IP 关联会话。
-    返回 (ok, msg, already_online)。"""
-    auth_type = detect_auth_type(settings.portal_ip, settings.auth_type, settings.portal_port)
-    if auth_type is AuthType.DRCOM:
-        return _drcom_login(settings)
-    return _legacy_login(settings)
+    last_reason = ""
+    if attempts:
+        last_reason = str(attempts[-1].get("reason", ""))
+    suffix = f"; 末次原因: {last_reason}" if last_reason else ""
+    return False, f"{msg}{suffix}", False
 
 
 def verify_portal_session(settings, local_ip):
-    """核验本次登录在门户侧的真实效果。
-    Dr.COM 走认证成功页特征; 旧门户复用 PortalSessionManager 查在线列表。
-    任何异常只记入返回值, 不外抛。"""
-    auth_type = detect_auth_type(settings.portal_ip, settings.auth_type, settings.portal_port)
-    if auth_type is AuthType.DRCOM:
-        online, detail = _drcom_status(settings.portal_ip, settings.portal_port)
-        if online is True:
-            return f"门户已确认在线: {detail} (ip={local_ip})"
-        return f"门户尚未确认在线 ({detail}), 以下一周期为准"
+    """核验本机在门户侧的真实状态: 基于 nau_core.is_online (online_list), 不读静态页标记。
+    仅用于输出诊断信息; 任何异常只写进返回值, 不外抛。"""
+    if nau_core is None:
+        return f"在线核验跳过: nau_core 不可用 ({CORE_IMPORT_ERROR})"
     try:
-        session = PortalSessionManager(settings.portal_ip).find_by_ip(local_ip)
-    except (PortalAPIError, urllib.error.URLError, http.client.HTTPException,
-            OSError, TimeoutError, json.JSONDecodeError, ValueError) as e:
-        return f"在线列表查询失败 (不影响登录结果): {e}"
-    if session is None:
-        return f"门户在线列表暂未出现 {local_ip} (可能有同步延迟, 以下一周期为准)"
-    login_at = session.login_time.strftime("%Y-%m-%d %H:%M:%S") if session.login_time else "N/A"
-    return (f"门户在线列表已确认本机: ip={session.ip} id={session.sid} "
-            f"user={session.username} 上线={login_at}")
+        online, row, reason = nau_core.is_online(
+            local_ip, api_base=settings.portal_api, source_ip=local_ip)
+    except Exception as e:
+        return f"在线核验查询失败 (不影响登录结果): {e}"
+    if online:
+        sid = (row or {}).get("online_session", "?")
+        return f"门户 online_list 已确认本机在线: ip={local_ip} session={sid} ({reason})"
+    return f"门户 online_list 暂未出现 {local_ip} (可能有同步延迟, 以下一周期为准): {reason}"
+
+
+def probe_internet_reason(settings, local_ip):
+    """按 Settings 发起一次外网探针, 返回 (ok, reason)。"""
+    return probe_internet(settings.detect_url, settings.portal_ip,
+                          detect_url_v6=settings.detect_url_v6, source_ip=local_ip)
 
 
 # ==================== 守护主循环 ====================
 
 def run_cycle(settings):
-    """单轮保活: 探测 -> (掉线则)登录 -> 核验门户侧状态。返回 CycleResult。"""
+    """单轮保活: 链路探测 -> 外网探针 -> 门户复核 -> (确认掉线才) 登录。
+
+    关键顺序 (需求 8): 探针失败**不等于**掉线。探针被上游丢包打偏时,
+    若直接登录会在门户侧制造一次无意义的重认证, 甚至把正常会话踢掉。
+    因此探针失败后必须先用 online_list 复核, 确认不在线才登录。
+    复核过程中若查询本身失败 (TransportError), 同样按"未确认在线"处理,
+    但仍会走登录流程, 因为此时外网探针已经明确不通。
+
+    返回 CycleResult。
+    """
     local_ip = detect_local_ip(settings.portal_ip)
     if local_ip is None:
         return CycleResult.NO_LINK
-    ok, reason = probe_internet(settings.detect_url, settings.portal_ip,
-                                detect_url_v6=settings.detect_url_v6)
+
+    ok, reason = probe_internet_reason(settings, local_ip)
     if ok:
         return CycleResult.ONLINE
-    log("WARN", f"外网探测失败 [{reason}] (ip={local_ip}), 尝试门户登录...")
-    login_ok, login_msg, already = portal_login(settings)
+
+    # 探针失败: 先用 online_list 复核, 避免把上游劣化误判成掉线
+    portal_online = False
+    if nau_core is None:
+        log("WARN", f"外网探测失败 [{reason}] (ip={local_ip}), 且 nau_core 不可用, 无法复核门户状态")
+    else:
+        try:
+            portal_online, _row, check_reason = nau_core.is_online(
+                local_ip, api_base=settings.portal_api, source_ip=local_ip)
+        except Exception as e:
+            # 复核失败不等价于掉线; 记录后继续走登录分支 (外网确实不通)
+            log("WARN", f"门户复核查询失败 [{e}], 按疑似掉线处理")
+            portal_online = False
+        else:
+            if portal_online:
+                log("INFO", f"探针失败但门户仍在线 ({check_reason}); "
+                            f"判为上游劣化, 本轮不登录 (ip={local_ip})")
+                return CycleResult.ONLINE
+
+    log("WARN", f"外网探测失败 [{reason}] (ip={local_ip}), 门户确认不在线, 尝试门户登录...")
+    login_ok, login_msg, already = portal_login(settings, local_ip)
     if not login_ok:
         log("ERROR", f"门户登录失败: {login_msg}")
         return CycleResult.LOGIN_FAIL
@@ -398,14 +453,19 @@ def run_daemon(settings):
     cycles = 0
     log("INFO", "=" * 52)
     log("INFO", f"NAU-AutoLogin keepalive started (Linux) portal={settings.portal_ip} user={settings.username}")
-    log("INFO", f"auth={settings.auth_type} probe={settings.detect_url} "
-                 f"probe_v6={settings.detect_url_v6} interval={interval}s")
+    log("INFO", f"probe={settings.detect_url} probe_v6={settings.detect_url_v6} interval={interval}s")
+    log("INFO", f"auth=CAS OAuth (nau_auth) use_proxy={settings.use_proxy} "
+                f"max_captcha_retry={settings.max_captcha_retry}")
+    if nau_core is None:
+        log("ERROR", f"nau_core 不可用, 判活与链路探测将全部失败: {CORE_IMPORT_ERROR}")
+    if nau_auth is None:
+        log("ERROR", f"nau_auth 不可用, 自动登录将不可用: {AUTH_IMPORT_ERROR}")
     log("INFO", "=" * 52)
     while True:
         result = None
         try:
             result = run_cycle(settings)
-        except Exception as exc:  # noqa: BROAD_EXCEPT_OK 顶层兜底: 守护进程须存活, Restart=always 是最后防线
+        except Exception as exc:  # 顶层兜底: 守护进程须存活, Restart=always 是最后防线
             log("ERROR", f"保活周期异常: {exc!r}")
         if result is CycleResult.ONLINE:
             backoff = interval
@@ -426,7 +486,7 @@ def run_daemon(settings):
 
 def main(argv=None):
     """入口: --once 单轮运行 (健康检查/手动测试), 默认守护常驻"""
-    parser = argparse.ArgumentParser(description="NAU campus portal keepalive daemon (Linux, stdlib only)")
+    parser = argparse.ArgumentParser(description="NAU campus portal keepalive daemon (Linux)")
     parser.add_argument("--once", action="store_true",
                         help="run a single keepalive cycle then exit (install.sh health check)")
     parser.add_argument("--config", type=Path, default=None,
@@ -438,7 +498,11 @@ def main(argv=None):
         log("ERROR", str(e))
         return 2
     if args.once:
-        result = run_cycle(settings)
+        try:
+            result = run_cycle(settings)
+        except Exception as exc:  # 单轮模式不允许抛栈: install.sh 只看退出码与日志
+            log("ERROR", f"单轮检测异常: {exc!r}")
+            return 1
         if result is CycleResult.ONLINE:
             log("INFO", "单轮检测通过: 外网连通, 无需登录")
         elif result is CycleResult.NO_LINK:
