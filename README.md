@@ -271,6 +271,56 @@ Windows 与 Linux 共用同一套认证实现，**没有**后端分支可选，�
 判活**不再**依赖静态页标记：`3.htm` 是静态页，`Dr.COMWebLoginID_3` 字样在 `1.htm`/`2.htm`/`3.htm` 中均存在，
 `Gno=02` 与在线状态无关，用它们判定会恒判“已在线”。
 
+### 运行环境要求
+
+| 项目 | 要求 | 说明 |
+|---|---|---|
+| Python | **>= 3.8** | 实测基线 **3.8.10 / Ubuntu 20.04**（gpu220）、3.10 / 3.12 均验证通过 |
+| 平台 | Linux，systemd | 树莓派 dc-pi、GPU 工作站 gpu220 均已实测部署 |
+| 网络 | 能到门户 | 校园网内网可达 10.255.252.12 |
+
+**为什么锁 3.8**：dataclass 的 slots 形参自 Python 3.10 才有，硬写 slots=True
+在 3.8 上会在 **import 期**抛 TypeError（unexpected keyword argument slots），
+整个守护进程直接起不来。当前实现按版本降级（_DATACLASS_SLOTS），
+非 3.10+ 退化为普通 frozen dataclass，语义不变。
+deploy/install.sh 已内置版本门禁，低于 3.8 会在**安装第一步**明确报错，
+不会等到 systemctl restart 之后才失败。
+
+### 依赖安装的两种做法
+
+**做法 A：venv（默认，需要 python3-venv）** —— install.sh 会自动尝试建 venv 并安装
+requirements.txt。依赖安装失败只告警不中断：保活与判活是纯标准库，缺依赖仍能运行，
+仅 CAS 自动登录不可用。
+
+**做法 B：--target 预置到 vendor（apt 源被校园门户拦截时的替代方案）** ——
+gpu220 采用此法，systemd 单元里以 PYTHONPATH 注入：
+
+```bash
+# 1) 把依赖装进版本目录下的 vendor（不需要 venv / ensurepip）
+pip3 install --target /opt/nau-autologin/current/vendor -r requirements.txt
+
+# 2) systemd 单元加一行环境变量
+Environment=PYTHONPATH=/opt/nau-autologin/current/vendor
+```
+
+对应单元片段（gpu220 实际使用，见 systemctl cat nau-autologin）：
+
+```ini
+[Service]
+User=daichuang
+WorkingDirectory=/opt/nau-autologin/current
+ExecStart=/usr/bin/python3 /opt/nau-autologin/current/linux/nau_keepalive.py
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=/opt/nau-autologin/current/vendor
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+```
+
+> 注意：vendor 里的 .pth / .dist-info 与 requirements.txt 版本必须一致；
+> 升级依赖时先清空 vendor 再重装，避免残留旧版本被优先导入。
 ### 1. 文件与目录约定
 
 | 路径 | 说明 |
