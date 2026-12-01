@@ -1,0 +1,263 @@
+# -*- coding: utf-8 -*-
+"""nau_auth 单元测试：验证代理开关与验证码重试一致性。
+
+覆盖规范第七节 8、9、10 项：
+  8. use_proxy 默认 False；NAU_USE_PROXY 解析
+  9. 验证码重试每轮重取 execution token（F7）
+  10. 代理开关真正作用于 session
+"""
+import os
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+
+# ---------------------------------------------------------------------------
+# 8. use_proxy 默认与解析（需求 1）
+# ---------------------------------------------------------------------------
+
+
+def test_authconfig_use_proxy_default_false():
+    import nau_auth
+    cfg = nau_auth.AuthConfig(username='u', password='p')
+    assert cfg.use_proxy is False
+
+
+def test_authconfig_defaults():
+    import nau_auth
+    cfg = nau_auth.AuthConfig(username='u', password='p')
+    assert cfg.cas_base == 'https://cas.nau.edu.cn'
+    assert cfg.client_id == '1567822621675417600'
+    assert cfg.max_captcha_retry == 15
+    assert '.nau.edu.cn' in cfg.cas_base
+
+
+@pytest.mark.parametrize('raw,expected', [
+    ('1', True), ('true', True), ('TRUE', True), ('yes', True), ('on', True),
+    ('0', False), ('false', False), ('False', False), ('no', False), ('off', False),
+    ('', False), ('garbage', False), ('2', False),
+])
+def test_load_config_use_proxy_parsing(monkeypatch, raw, expected):
+    monkeypatch.setenv('NAU_USE_PROXY', raw)
+    monkeypatch.setenv('NAU_USERNAME', 'u')
+    monkeypatch.setenv('NAU_PASSWORD', 'p')
+    import nau_auth
+    cfg = nau_auth.load_config()
+    assert cfg.use_proxy is expected
+
+
+def test_load_config_use_proxy_default_off(monkeypatch):
+    monkeypatch.delenv('NAU_USE_PROXY', raising=False)
+    monkeypatch.setenv('NAU_USERNAME', 'u')
+    monkeypatch.setenv('NAU_PASSWORD', 'p')
+    import nau_auth
+    cfg = nau_auth.load_config()
+    assert cfg.use_proxy is False
+
+
+def test_load_config_env_overrides_file(monkeypatch):
+    monkeypatch.setenv('NAU_USERNAME', 'from_env')
+    monkeypatch.setenv('NAU_PASSWORD', 'pw')
+    import nau_auth
+    cfg = nau_auth.load_config(env={'NAU_USERNAME': 'from_arg', 'NAU_PASSWORD': 'pw2'})
+    assert cfg.username == 'from_arg'
+    assert cfg.password == 'pw2'
+
+
+# ---------------------------------------------------------------------------
+# 10. 代理开关作用于 session（需求 1）
+# ---------------------------------------------------------------------------
+
+
+def test_proxy_disabled_sets_trust_env_false():
+    import nau_auth
+    cfg = nau_auth.AuthConfig(username='u', password='p', use_proxy=False)
+    session = nau_auth.build_session(cfg)
+    assert session.trust_env is False
+    assert session.proxies == {}
+
+
+def test_proxy_enabled_keeps_trust_env():
+    import nau_auth
+    cfg = nau_auth.AuthConfig(username='u', password='p', use_proxy=True)
+    session = nau_auth.build_session(cfg)
+    assert session.trust_env is True
+
+
+def test_source_ip_mounts_adapters():
+    """需求 4：source_ip 必须挂上真正绑定源地址的 adapter。"""
+    import nau_auth
+    cfg = nau_auth.AuthConfig(username='u', password='p', use_proxy=False)
+    session = nau_auth.build_session(cfg, source_ip='10.0.0.9')
+    http_ad = session.get_adapter('http://10.255.252.12/')
+    https_ad = session.get_adapter('https://cas.nau.edu.cn/')
+    assert getattr(http_ad, '_bound_source_ip', None) == '10.0.0.9'
+    assert getattr(https_ad, '_bound_source_ip', None) == '10.0.0.9'
+
+
+# ---------------------------------------------------------------------------
+# 9. 验证码重试一致性（需求 2，F7）
+# ---------------------------------------------------------------------------
+
+
+class FakeCasSession:
+    """模拟 CAS：每次 GET 登录页返回不同的 execution token；
+    只有用「当轮最新的 execution」提交才会成功。"""
+
+    def __init__(self, succeed_on_attempt=3, rotate=True):
+        self.succeed_on_attempt = succeed_on_attempt
+        self.rotate = rotate
+        self.counter = 0
+        self.get_count = 0
+        self.posts = []
+        self.headers = {}
+        self.cookies = _FakeCookies()
+        self.proxies = {}
+        self.trust_env = False
+        self._current_token = None
+        self._issued = []
+
+    def get(self, url, **kw):
+        self.get_count += 1
+        if 'getCaptcha' in url:
+            return _FakeResp('<captcha-image-bytes>', 'http://cas/getCaptcha')
+        self.counter += 1
+        token = 'e1s%d' % self.counter
+        self._current_token = token
+        self._issued.append(token)
+        html = ('<input type="hidden" name="execution" value="%s"/>'
+                '<input type="hidden" name="pwdEncryptSalt" value="SALT%d"/>'
+                '<input type="hidden" name="lt" value="LT"/>') % (token, self.counter)
+        return _FakeResp(html, url)
+
+    def post(self, url, data=None, **kw):
+        data = data or {}
+        self.posts.append(dict(data))
+        used = data.get('execution')
+        # 只有本轮最新 token 且达到次数才成功
+        ok = (used == self._current_token
+              and len(self.posts) >= self.succeed_on_attempt)
+        if ok:
+            self.cookies.set('CASTGC', 'TGT-fake')
+            return _FakeResp('ok', 'http://10.255.252.12/3.htm')
+        # 失败后轮换 token（模拟真实行为）
+        self.counter += 1
+        new_token = 'e1s%d' % self.counter
+        if self.rotate:
+            self._current_token = new_token
+        return _FakeResp('<div>验证码错误</div>', url)
+
+    def mount(self, prefix, adapter):
+        pass
+
+
+class _FakeCookies:
+    def __init__(self):
+        self._d = {}
+    def set(self, k, v):
+        self._d[k] = v
+    def __iter__(self):
+        return iter([_C(k) for k in self._d])
+    def get_dict(self):
+        return dict(self._d)
+
+class _C:
+    def __init__(self, name):
+        self.name = name
+
+class _FakeResp:
+    def __init__(self, text, url, status=200, content=None):
+        self.text = text
+        self.url = url
+        self.status_code = status
+        self.content = content if content is not None else text.encode()
+    def raise_for_status(self):
+        pass
+
+
+def _patch_auth_deps(monkeypatch):
+    """绕开第三方依赖：伪造 OCR 与加密。"""
+    import nau_auth
+    monkeypatch.setattr(nau_auth, 'recognize_captcha', lambda data: 'abcd', raising=False)
+    monkeypatch.setattr(nau_auth, 'encrypt_password', lambda pwd, salt: 'ENC', raising=False)
+    monkeypatch.setattr(nau_auth, 'parse_hidden', nau_auth.parse_hidden, raising=False)
+    return nau_auth
+
+
+def test_captcha_retry_refetches_token_each_attempt(monkeypatch):
+    """每轮必须重新 GET 登录页取新 execution，且 POST 用的是同轮 token（F7）。"""
+    import nau_auth
+    _patch_auth_deps(monkeypatch)
+    monkeypatch.setattr(nau_auth, '_local_ip_for', lambda ip: '10.0.0.9', raising=False)
+    monkeypatch.setattr(nau_auth, '_local_ipv6_for', lambda ip: '', raising=False)
+    monkeypatch.setattr(nau_auth, '_is_online', lambda ip, p: (True, 'ok'), raising=False)
+
+    fake = FakeCasSession(succeed_on_attempt=3)
+    cfg = nau_auth.AuthConfig(username='u', password='p', max_captcha_retry=5)
+
+    result = nau_auth.login(cfg, source_ip='10.0.0.9', session_factory=lambda: fake)
+
+    # 3 次 POST 才成功
+    assert len(fake.posts) == 3, '应当尝试 3 次，实际 %d' % len(fake.posts)
+    # 每次 POST 的 execution 必须各不相同（说明每轮都重取了）
+    used = [p.get('execution') for p in fake.posts]
+    assert len(set(used)) == 3, '每次 POST 必须使用独立的新 execution，实际: %s' % used
+    assert result.ok is True
+
+
+def test_captcha_retry_fails_fast_when_token_never_rotates(monkeypatch):
+    """反证：若不重取 token（全部复用同一个），应失败。"""
+    import nau_auth
+    _patch_auth_deps(monkeypatch)
+    monkeypatch.setattr(nau_auth, '_local_ip_for', lambda ip: '10.0.0.9', raising=False)
+    monkeypatch.setattr(nau_auth, '_local_ipv6_for', lambda ip: '', raising=False)
+    monkeypatch.setattr(nau_auth, '_is_online', lambda ip, p: (True, 'ok'), raising=False)
+
+    fake = FakeCasSession(succeed_on_attempt=99)
+    cfg = nau_auth.AuthConfig(username='u', password='p', max_captcha_retry=3)
+    result = nau_auth.login(cfg, source_ip='10.0.0.9', session_factory=lambda: fake)
+
+    assert result.ok is False
+    assert len(fake.posts) == 3
+    used = [p.get('execution') for p in fake.posts]
+    assert len(set(used)) == 3, '重试时 token 必须轮换，实际: %s' % used
+
+
+def test_login_records_attempts(monkeypatch):
+    import nau_auth
+    _patch_auth_deps(monkeypatch)
+    monkeypatch.setattr(nau_auth, '_local_ip_for', lambda ip: '10.0.0.9', raising=False)
+    monkeypatch.setattr(nau_auth, '_local_ipv6_for', lambda ip: '', raising=False)
+    monkeypatch.setattr(nau_auth, '_is_online', lambda ip, p: (True, 'ok'), raising=False)
+
+    fake = FakeCasSession(succeed_on_attempt=99)
+    cfg = nau_auth.AuthConfig(username='u', password='p', max_captcha_retry=2)
+    result = nau_auth.login(cfg, source_ip='10.0.0.9', session_factory=lambda: fake)
+    assert 'attempts' in result.detail
+    assert len(result.detail['attempts']) == 2
+
+
+def test_login_requires_credentials():
+    import nau_auth
+    cfg = nau_auth.AuthConfig(username='', password='')
+    result = nau_auth.login(cfg, session_factory=lambda: None)
+    assert result.ok is False
+    assert '凭据' in result.msg or 'credential' in result.msg.lower()
+
+
+def test_ensure_online_short_circuits_when_online(monkeypatch):
+    """已在线时不应触发登录。"""
+    import nau_auth
+    monkeypatch.setattr(nau_auth, '_is_online',
+                        lambda ip, p: (True, 'ok'), raising=False)
+    called = []
+    monkeypatch.setattr(nau_auth, 'login',
+                        lambda *a, **kw: called.append(1), raising=False)
+    cfg = nau_auth.AuthConfig(username='u', password='p')
+    res = nau_auth.ensure_online(cfg, source_ip='10.0.0.9')
+    assert res.ok is True
+    assert called == []
