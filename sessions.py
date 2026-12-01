@@ -13,10 +13,20 @@ Location: sessions.py
   python sessions.py -k-all --exclude 10.100.109.52   下线全部但保留指定 IP
   python sessions.py -w                     流量巡检: 两次采样, 找出零流量幽灵会话
   python sessions.py -w --interval 300 --min-age 1800
-  python sessions.py -d [YYYYMM]            查看历史会话详单 (默认当月)
+  python sessions.py -d [YYYYMM]            历史会话详单 (接口已随旧门户下线, 仅作提示)
   python sessions.py -l --json              JSON 输出 (便于脚本集成)
 
 退出码: 0=成功 1=网络/请求失败 2=门户业务错误 3=参数错误
+
+2026-12-01 适配说明 (契约 docs/FIX_SPEC_2026-12.md):
+  1. 认证服务器由旧自服务门户 10.255.254.23 迁移到深澜 eportal 10.255.252.12，
+     默认 PORTAL_IP 同步改为 10.255.252.12 (旧地址已彻底下线, F11)。
+  2. 门户下线语义变了：按 F3，logout 不带 wlan_user_ip + wlan_user_mac 会注销
+     账号下**全部**会话；按 F4，两者同时带齐才只注销该**单条**会话。
+     因此本工具一律把 SessionInfo 对象交给 PortalSessionManager.kick()，
+     由它在 nau_core.logout 里强制带齐 ip 与 mac —— 注销是**按单条会话定向**的，
+     不会影响同账号的其他设备 (手机/平板/树莓派等保持在线)。
+  3. 旧自服务接口 /api/selfservice/v1/acctdetail 随旧门户一并下线，-d 只做提示。
 """
 
 import os
@@ -33,7 +43,6 @@ from session_manager import (
     PortalAPIError,
     human_bytes,
     human_duration,
-    long2ip,
 )
 
 
@@ -82,6 +91,7 @@ def load_env():
 
 
 def load_settings():
+    """读取配置。PORTAL_IP 默认值已随门户迁移改为 10.255.252.12。"""
     load_env()
     cfg = configparser.ConfigParser()
     for p in (os.path.join(get_script_dir(), "config.ini"),
@@ -93,10 +103,34 @@ def load_settings():
                 pass
             break
     return {
-        "PORTAL_IP": os.environ.get("NAU_PORTAL_IP", "10.255.254.23").strip(),
+        # 旧自服务门户 10.255.254.23 已下线 (F11)，默认随之迁到深澜 eportal
+        "PORTAL_IP": os.environ.get("NAU_PORTAL_IP", "10.255.252.12").strip(),
+        # eportal API 基址 (注意端口 803；OAuth 回调用的是 801)
+        "PORTAL_API": os.environ.get("NAU_PORTAL_API", "http://10.255.252.12:803/eportal/portal/").strip(),
+        # 账号级会话查询依赖 user_account 参数，缺它拿不到账号下全部在线会话
+        "USERNAME": os.environ.get("NAU_USERNAME", "").strip(),
         "ENABLE_SESSION_CLEANUP": cfg.getboolean("session_mgmt", "enable_session_cleanup", fallback=True),
         "RECENT_IPS_MAX": cfg.getint("session_mgmt", "recent_ips_max", fallback=5),
     }
+
+
+def create_manager(settings):
+    """
+    构造 PortalSessionManager。
+
+    新版会话管理是委托 nau_core 的薄壳，构造签名可能带 api_base / account / mac 等
+    扩展形参；旧版只接受 portal_ip。这里按"先富后简"尝试，兼容并行改写期的两种实现，
+    任一形态都不会抛 TypeError 打断命令行工具。
+    """
+    portal_ip = settings.get("PORTAL_IP")
+    rich_kwargs = {
+        "api_base": settings.get("PORTAL_API"),
+        "account": settings.get("USERNAME") or None,
+    }
+    try:
+        return PortalSessionManager(portal_ip, **rich_kwargs)
+    except TypeError:
+        return PortalSessionManager(portal_ip)
 
 
 # ==================== 输出格式化 ====================
@@ -105,31 +139,30 @@ def print_session_table(sessions):
     if not sessions:
         print("当前账号无在线会话。")
         return
-    print(f"在线会话数: {len(sessions)}")
-    print(f"{'序号':<4} {'IP':<16} {'MAC':<19} {'区域':<12} {'上线时间':<18} {'时长':<12} {'下行/上行':<16} {'会话id'}")
+    print("在线会话数: %d" % len(sessions))
+    print("%-4s %-16s %-19s %-12s %-18s %-12s %-16s %s"
+          % ("序号", "IP", "MAC", "区域", "上线时间", "时长", "下行/上行", "会话id"))
     print("-" * 118)
     for i, s in enumerate(sessions, 1):
         lt = s.login_time.strftime("%m-%d %H:%M:%S") if s.login_time else "N/A"
         area = (s.area or "")[:10]
-        print(f"{i:<4} {s.ip:<16} {s.mac:<19} {area:<12} {lt:<18} "
-              f"{human_duration(s.duration):<12} "
-              f"{human_bytes(s.rx_bytes) + '/' + human_bytes(s.tx_bytes):<16} {s.sid}")
+        traffic = human_bytes(s.rx_bytes) + "/" + human_bytes(s.tx_bytes)
+        print("%-4d %-16s %-19s %-12s %-18s %-12s %-16s %s"
+              % (i, s.ip, s.mac, area, lt, human_duration(s.duration), traffic, s.sid))
 
 
-def print_detail_table(rows):
-    if not rows:
-        print("无历史会话记录。")
-        return
-    print(f"历史会话记录数: {len(rows)}")
-    print(f"{'上线时间':<18} {'时长':<12} {'下行':<10} {'上行':<10} {'IP':<16} {'MAC':<19} {'区域'}")
-    print("-" * 108)
-    for r in rows:
-        st = r.get("acctstarttime")
-        lt = datetime.fromtimestamp(st).strftime("%m-%d %H:%M:%S") if st else "N/A"
-        area = ((r.get("area") or {}).get("name") or "")[:10]
-        print(f"{lt:<18} {human_duration(r.get('acctsessiontime')):<12} "
-              f"{human_bytes(r.get('acctinputoctets_ipv4')):<10} {human_bytes(r.get('acctoutputoctets_ipv4')):<10} "
-              f"{long2ip(r.get('user_ipv4')):<16} {(r.get('mac') or ''):<19} {area}")
+def find_session_by_id(mgr, sid_text):
+    """
+    按会话 id 精确定位 SessionInfo。
+
+    新版 sid 取自 eportal 的 online_session，可能是字符串也可能是整数，
+    这里统一按字符串比对，避免类型不一致导致的"找不到"。
+    """
+    target = str(sid_text).strip()
+    for s in mgr.list_sessions():
+        if str(s.sid).strip() == target:
+            return s
+    return None
 
 
 # ==================== 子命令实现 ====================
@@ -144,25 +177,36 @@ def cmd_list(mgr, as_json):
 
 
 def cmd_kick(mgr, target):
-    """target 为 IP (含点) 或纯数字会话 id"""
+    """
+    target 为 IP (含点) 或纯数字会话 id。
+
+    定向注销 (需求 3/F4)：始终把 SessionInfo 对象交给 mgr.kick()，由 session_manager
+    转调 nau_core.logout(ip, mac)，确保请求同时带 wlan_user_ip 与 wlan_user_mac。
+    绝不裸传 id 或发匿名 logout —— 那样会按 F3 注销账号下全部会话，误伤其他设备。
+    """
     target = target.strip()
     if target.replace(".", "").isdigit() and "." in target:
         s = mgr.find_by_ip(target)
         if s is None:
-            print(f"[跳过] {target} 当前无在线会话 (可能已超时自动清除)")
+            print("[跳过] %s 当前无在线会话 (可能已超时自动清除)" % target)
             return 0
-        print(f"命中会话: IP={s.ip} MAC={s.mac} 区域={s.area} 会话id={s.sid}")
-        ok, msg = mgr.kick(s.sid)
+        print("命中会话: IP=%s MAC=%s 区域=%s 会话id=%s" % (s.ip, s.mac, s.area, s.sid))
+        ok, msg = mgr.kick(s)
     elif target.isdigit():
-        print(f"按会话 id 下线: {target}")
-        ok, msg = mgr.kick(int(target))
+        # 纯数字 id：先定位到会话对象，拿到 ip+mac 才能定向注销
+        s = find_session_by_id(mgr, target)
+        if s is None:
+            print("[跳过] 会话 id %s 当前无在线会话 (可能已超时自动清除)" % target)
+            return 0
+        print("按会话 id 下线: %s -> IP=%s MAC=%s 区域=%s" % (target, s.ip, s.mac, s.area))
+        ok, msg = mgr.kick(s)
     else:
-        print(f"参数错误: '{target}' 既不是 IP 也不是数字 id", file=sys.stderr)
+        print("参数错误: '%s' 既不是 IP 也不是数字 id" % target, file=sys.stderr)
         return 3
     if ok:
-        print(f"下线成功: {target}")
+        print("下线成功: %s" % target)
         return 0
-    print(f"下线失败: {msg}", file=sys.stderr)
+    print("下线失败: %s" % msg, file=sys.stderr)
     return 1
 
 
@@ -179,12 +223,12 @@ def cmd_kick_all(mgr, exclude, assume_yes):
     print("将下线以下会话:")
     for s in targets:
         lt = s.login_time.strftime("%m-%d %H:%M:%S") if s.login_time else "N/A"
-        print(f"  {s.ip:<16} {s.mac:<19} {s.area:<12} 上线={lt} id={s.sid}")
+        print("  %-16s %-19s %-12s 上线=%s id=%s" % (s.ip, s.mac, s.area, lt, s.sid))
     for s in skipped:
-        print(f"  [保留] {s.ip}")
+        print("  [保留] %s" % s.ip)
     if not assume_yes:
         try:
-            answer = input(f"确认下线以上 {len(targets)} 个会话? [y/N] ").strip().lower()
+            answer = input("确认下线以上 %d 个会话? [y/N] " % len(targets)).strip().lower()
         except EOFError:
             answer = ""
         if answer not in ("y", "yes"):
@@ -192,24 +236,25 @@ def cmd_kick_all(mgr, exclude, assume_yes):
             return 0
     failed = 0
     for s in targets:
-        ok, msg = mgr.kick(s.sid)
-        status = "成功" if ok else f"失败({msg})"
-        print(f"  {s.ip:<16} -> {status}")
+        # 逐条定向注销：每条都带自己的 ip+mac，只清这一条会话
+        ok, msg = mgr.kick(s)
+        status = "成功" if ok else "失败(%s)" % msg
+        print("  %-16s -> %s" % (s.ip, status))
         if not ok:
             failed += 1
-    print(f"完成: 成功 {len(targets) - failed} 个, 失败 {failed} 个")
+    print("完成: 成功 %d 个, 失败 %d 个" % (len(targets) - failed, failed))
     return 0 if failed == 0 else 1
 
 
 def cmd_watch(mgr, interval, min_age, as_json):
     """流量巡检: 两次采样算增量, 零增量且上线较久的会话判定为幽灵会话"""
-    print(f"[巡检] 第 1 次采样 ...")
+    print("[巡检] 第 1 次采样 ...")
     try:
         snap1 = mgr.traffic_snapshot()
     except Exception as e:
-        print(f"请求失败: {e}", file=sys.stderr)
+        print("请求失败: %s" % e, file=sys.stderr)
         return 1
-    print(f"[巡检] 第 1 次采样完成 ({len(snap1)} 个会话), 等待 {interval} 秒后第 2 次采样 ...")
+    print("[巡检] 第 1 次采样完成 (%d 个会话), 等待 %d 秒后第 2 次采样 ..." % (len(snap1), interval))
     if interval > 0:
         time.sleep(interval)
     snap2 = mgr.traffic_snapshot()
@@ -236,20 +281,23 @@ def cmd_watch(mgr, interval, min_age, as_json):
                          ensure_ascii=False, indent=2, default=str))
         return 0
 
-    print(f"\n[巡检结果] 采样间隔 {interval}s, 幽灵判定阈值: 上线 >= {human_duration(min_age)} 且流量增量为 0")
-    print(f"  活跃会话: {len(active)} 个")
+    print("\n[巡检结果] 采样间隔 %ds, 幽灵判定阈值: 上线 >= %s 且流量增量为 0"
+          % (interval, human_duration(min_age)))
+    print("  活跃会话: %d 个" % len(active))
     for a in active:
-        print(f"    {a['ip']:<16} 增量 {human_bytes(max(a['delta_bytes'], 0)):<10} 已在线 {human_duration(a['duration'])}")
+        print("    %-16s 增量 %-10s 已在线 %s"
+              % (a["ip"], human_bytes(max(a["delta_bytes"], 0)), human_duration(a["duration"])))
     if gone:
-        print(f"  巡检期间自行掉线: {len(gone)} 个 -> {', '.join(gone)}")
+        print("  巡检期间自行掉线: %d 个 -> %s" % (len(gone), ", ".join(gone)))
     if new:
-        print(f"  巡检期间新上线: {len(new)} 个 -> {', '.join(new)}")
+        print("  巡检期间新上线: %d 个 -> %s" % (len(new), ", ".join(new)))
     if ghosts:
-        print(f"  !! 疑似幽灵会话: {len(ghosts)} 个 (零流量且上线较久, 设备可能已离开)")
+        print("  !! 疑似幽灵会话: %d 个 (零流量且上线较久, 设备可能已离开)" % len(ghosts))
         for g in ghosts:
             lt = g["login_time"].strftime("%m-%d %H:%M:%S") if g["login_time"] else "N/A"
-            print(f"    {g['ip']:<16} 上线={lt} 已在线 {human_duration(g['duration'])} "
-                  f"总流量 {human_bytes(g['rx'] + g['tx'])}")
+            print("    %-16s 上线=%s 已在线 %s 总流量 %s"
+                  % (g["ip"], lt, human_duration(g["duration"]),
+                     human_bytes(g["rx"] + g["tx"])))
         print("  清理命令: python sessions.py -k <IP>")
     else:
         print("  未发现幽灵会话。")
@@ -257,8 +305,17 @@ def cmd_watch(mgr, interval, min_age, as_json):
 
 
 def cmd_detail(mgr, month):
-    rows = mgr.acct_detail(month=month)
-    print_detail_table(rows)
+    """
+    历史会话详单。
+
+    旧自服务接口 /api/selfservice/v1/acctdetail 随认证服务器迁移一并下线 (F11)，
+    深澜 eportal 未暴露等价接口。这里明确提示并返回 0，不再调用 mgr.acct_detail()，
+    以免下游薄壳实现变化时抛异常或被误读成"确实没有历史记录"。
+    """
+    requested = month or "当月"
+    print("该接口已随旧门户下线: /api/selfservice/v1/acctdetail (请求月份: %s)" % requested)
+    print("旧自服务门户 10.255.254.23 已完全不可达, 深澜 eportal 未提供历史详单接口。")
+    print("如需历史会话记录, 请在校园网自助服务网页端查看。")
     return 0
 
 
@@ -286,12 +343,12 @@ def main(argv=None):
     parser.add_argument("--min-age", type=int, default=1800,
                         help="巡检幽灵判定: 最短上线时长秒 (默认 1800)")
     parser.add_argument("-d", "--detail", nargs="?", const="", default=None, metavar="YYYYMM",
-                        help="查看历史会话详单 (默认当月)")
+                        help="查看历史会话详单 (该接口已随旧门户下线)")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出")
     args = parser.parse_args(argv)
 
     settings = load_settings()
-    mgr = PortalSessionManager(settings["PORTAL_IP"])
+    mgr = create_manager(settings)
 
     actions = [args.list, bool(args.kick), args.kick_all, args.watch, args.detail is not None]
     if not any(actions):
@@ -310,10 +367,10 @@ def main(argv=None):
         if args.detail is not None:
             rc = cmd_detail(mgr, args.detail or None) or rc
     except PortalAPIError as e:
-        print(f"门户接口业务错误: {e}", file=sys.stderr)
+        print("门户接口业务错误: %s" % e, file=sys.stderr)
         return 2
     except Exception as e:
-        print(f"请求失败 (请确认已在校园网环境): {e}", file=sys.stderr)
+        print("请求失败 (请确认已在校园网环境): %s" % e, file=sys.stderr)
         return 1
     return rc
 
