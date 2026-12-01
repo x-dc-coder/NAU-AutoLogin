@@ -24,3 +24,11 @@ linux/config.ini
 # 运行时状态与临时产物
 state.json
 *.pid
+
+# 编辑备份与临时残留（手工排查/改代码时产生，绝不入库）
+*.bak
+*.bak.*
+*.bak-*
+*.orig
+*.rej
+*~

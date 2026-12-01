@@ -71,6 +71,15 @@ done
 [ "$(id -u)" -eq 0 ] || die "请用 sudo 运行"
 command -v systemctl >/dev/null || die "未检测到 systemd"
 command -v python3   >/dev/null || die "未检测到 python3"
+
+# 版本门禁: nau_keepalive.py 以 Python 3.8 为基线, 且 dataclass 的 slots 形参
+# 自 3.10 才有 —— 低于 3.8 直接无法启动。没有这道检查时, 低版本会一路装完,
+# 直到 systemctl restart 才炸, 排查成本极高 (2026-12-01 gpu220 上踩过一次)。
+PY_VER="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo "0.0")"
+if [ "$(printf '%s\n3.8\n' "$PY_VER" | sort -V | head -n 1)" != "3.8" ]; then
+  die "Python 版本过低: 需要 >= 3.8, 当前 $PY_VER ($(python3 --version 2>&1))"
+fi
+log "Python 版本检查通过: $PY_VER"
 if [ -z "$APP_USER" ]; then
   warn "未指定 --user 且无 SUDO_USER, 守护进程将以 root 运行 (不推荐)"
   APP_USER="root"
