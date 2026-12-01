@@ -16,9 +16,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        python-version: ["3.8", "3.10", "3.12"]
         include:
+          # ubuntu-latest (24.04) 已不提供 Python 3.8 预编译包，setup-python 会直接失败。
+          # 3.8 基线用 ubuntu-22.04 覆盖；它正是 gpu220 (20.04) 的近似环境。
+          - os: ubuntu-22.04
+            python-version: "3.8"
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.12"
           # Windows 是主平台，单独覆盖一次：部分用例（如 .pyw 加载）依赖 Win32
           - os: windows-latest
             python-version: "3.10"
@@ -33,7 +39,12 @@ jobs:
       - name: Install test deps
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest
+          # requests 是必需项：test_nau_auth 里 3 个用例直接调用
+          # nau_auth.build_session()，它会 import requests 并构造真实 Session
+          # （只构造不联网）。缺它会 ModuleNotFoundError。
+          # 其余 CAS 依赖（pycryptodome / Pillow / ddddocr）由用例内的
+          # monkeypatch 打桩，无需安装。
+          python -m pip install pytest requests
 
       - name: Show interpreter info
         run: python -c "import sys; print(sys.version)"
