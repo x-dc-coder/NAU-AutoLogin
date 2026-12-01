@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: pytest (py${{ matrix.python-version }} / ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.8", "3.10", "3.12"]
+        include:
+          # Windows 是主平台，单独覆盖一次：部分用例（如 .pyw 加载）依赖 Win32
+          - os: windows-latest
+            python-version: "3.10"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install test deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+
+      - name: Show interpreter info
+        run: python -c "import sys; print(sys.version)"
+
+      - name: Run unit tests
+        # 测试全部离线（假 transport / 假 session），不访问真实门户
+        run: python -m pytest tests -q
+
+      - name: Byte-compile all modules
+        run: |
+          python -m py_compile nau_core.py nau_auth.py nau_portal_login.py session_manager.py sessions.py diagnose.py
+          python -m py_compile linux/nau_keepalive.py
+
+      - name: Byte-compile Windows daemon (best effort)
+        continue-on-error: true
+        run: python -m py_compile nau_autologin.pyw
+
+  contract:
+    name: 部署契约一致性
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: deploy.yml required_paths 必须全部存在
+        run: |
+          python - <<'CHECK'
+          import os, re, sys
+          text = open("deploy.yml", encoding="utf-8").read()
+          m = re.search(r"required_paths:\s*\[([^\]]+)\]", text)
+          assert m, "deploy.yml 缺少 required_paths"
+          paths = [p.strip() for p in m.group(1).split(",") if p.strip()]
+          missing = [p for p in paths if not os.path.exists(p)]
+          if missing:
+              print("缺失:", missing)
+              sys.exit(1)
+          print("required_paths 全部存在:", len(paths), "项")
+          CHECK
+
+      - name: release.yml 打包清单必须覆盖 required_paths
+        run: |
+          python - <<'CHECK'
+          import re, sys
+          deploy = open("deploy.yml", encoding="utf-8").read()
+          release = open(".github/workflows/release.yml", encoding="utf-8").read()
+          m = re.search(r"required_paths:\s*\[([^\]]+)\]", deploy)
+          need = [p.strip() for p in m.group(1).split(",") if p.strip()]
+          # 只需校验文件名在 archive 清单里出现（目录型路径由目录本身覆盖）
+          bad = []
+          for p in need:
+              base = p.split("/")[-1]
+              if base not in release and p not in release:
+                  bad.append(p)
+          if bad:
+              print("release.yml 未打包:", bad)
+              sys.exit(1)
+          print("release.yml 覆盖全部 required_paths")
+          CHECK
+
+      - name: install.sh 必须含 Python 版本门禁
+        run: |
+          grep -q "PY_VER=" deploy/install.sh || { echo "install.sh 缺少版本门禁"; exit 1; }
+          grep -q "3.8" deploy/install.sh || { echo "install.sh 未校验 3.8 基线"; exit 1; }
+          bash -n deploy/install.sh
+          echo "install.sh 版本门禁与语法均通过"
