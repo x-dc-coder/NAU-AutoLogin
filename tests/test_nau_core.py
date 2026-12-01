@@ -477,25 +477,38 @@ def test_is_online_still_raises_on_real_api_error(fake_transport):
         nau_core.is_online('10.0.0.9', source_ip='10.0.0.9', transport=fake_transport)
 
 
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="nau_autologin.pyw 模块级调用 ctypes.WinDLL(iphlpapi)，非 Windows 无法导入")
 def test_check_tristate_mapping_offline_is_not_query_error():
-    """守护层三态映射：未在线 -> NO_SESSION，不被误判成 QUERY_ERROR。"""
+    """守护层三态映射：未在线 -> NO_SESSION，不被误判成 QUERY_ERROR。
+
+    跨平台说明（2026-12-01 修正）：
+      原实现用 spec_from_file_location 加载 .pyw，在 Linux 上恒返回 None ——
+      因为 Linux 的 importlib.machinery.SOURCE_SUFFIXES 只有 [".py"]，不含 ".pyw"。
+      即使绕过这一点，nau_autologin.pyw 模块级就调用 ctypes.WinDLL("iphlpapi.dll")，
+      非 Windows 必然 AttributeError。故该用例在非 Windows 平台跳过而非失败。
+      加载方式同时改用 SourceFileLoader 显式指定后缀，不依赖 SOURCE_SUFFIXES。
+    """
+    import importlib.machinery
     import importlib.util
-    import os as _os
 
-    pyw = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))),
-                        'nau_autologin.pyw')
-    if not _os.path.exists(pyw):
-        pytest.skip('nau_autologin.pyw 不存在')
-    spec = importlib.util.spec_from_file_location('_daemon_tristate', pyw)
+    pyw = os.path.join(ROOT, "nau_autologin.pyw")
+    if not os.path.exists(pyw):
+        pytest.skip("nau_autologin.pyw 不存在")
+
+    # 显式指定加载器：.pyw 不在 SOURCE_SUFFIXES 里，不能用 spec_from_file_location
+    loader = importlib.machinery.SourceFileLoader("_daemon_tristate", pyw)
+    spec = importlib.util.spec_from_loader("_daemon_tristate", loader)
+    assert spec is not None, "SourceFileLoader 应能为 .pyw 构造 spec"
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    loader.exec_module(mod)
 
-    body = jsonp({'result': 0, 'msg': '获取用户在线信息数据为空！', 'list': [], 'total': 0})
     orig = mod.nau_core.is_online
     try:
-        mod.nau_core.is_online = lambda ip, **kw: (False, None, 'online_list 无在线记录（未认证）')
-        state, row, reason = mod.check_portal_online('10.255.252.12', '10.200.48.84',
-                                                     settings={'PORTAL_API': 'http://x/'})
+        mod.nau_core.is_online = lambda ip, **kw: (False, None,
+                                                  "online_list 无在线记录（未认证）")
+        state, row, reason = mod.check_portal_online(
+            "10.255.252.12", "10.200.48.84", settings={"PORTAL_API": "http://x/"})
         assert state == mod.NO_SESSION
         assert state != mod.QUERY_ERROR
     finally:
