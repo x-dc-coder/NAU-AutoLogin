@@ -3,6 +3,11 @@
 *.env
 !*.env.example
 
+# CAS 会话票据缓存（含 CASTGC，等同登录凭据）
+cas_cookies.json
+portal_cookies.json
+cookies.json
+
 # 运行日志
 *.log
 logs/
@@ -15,3 +20,7 @@ __pycache__/
 .nau-autologin/
 .portal-keepalive/
 linux/config.ini
+
+# 运行时状态与临时产物
+state.json
+*.pid
