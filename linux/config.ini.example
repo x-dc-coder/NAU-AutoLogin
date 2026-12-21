@@ -23,6 +23,10 @@ detect_url = http://connect.rom.miui.com/generate_204
 # 留空则禁用 v6 补测 (v4 失败即视为掉线)
 detect_url_v6 = http://cp.cloudflare.com/generate_204
 
+# 指定校园网出口物理网卡（如 wlan0 / eth0；环境变量 NAU_IFACE 可覆盖）
+# 留空时自动探测，并在路由命中 TUN/Fake-IP（如 198.18.0.1）时自动回落到物理网卡
+iface =
+
 [cas]
 # CAS OAuth 认证参数 (与 Windows config.ini 的 [cas] 段同名同义)
 # 注意: 这两项必须留在 [cas] 段 —— nau_keepalive.load_settings 从 [cas] 读取,
@@ -36,3 +40,44 @@ use_proxy = false
 # 验证码识别失败时的最大重试轮数 (每轮都重新 GET 登录页取新的 execution token,
 # 旧 token 一次性失效, 复用必失败)
 max_captcha_retry = 15
+
+[failover]
+# Linux 有线/无线双通道故障转移（默认关闭，保留单通道行为）
+enabled = false
+# 主通道留空时继承上面 iface / NAU_IFACE；启用时必须配置两块不同网卡
+primary_iface =
+backup_iface =
+
+# 双通道检测周期（秒，最小 5）；留空/非法值回退 portal.check_interval
+check_interval = 30
+# 上游劣化、断链、认证失败的连续触发阈值
+fail_threshold = 2
+link_fail_threshold = 2
+auth_fail_threshold = 2
+
+# 主通道连续健康多少轮后自动回切；关闭回切时主通道恢复后保持 STANDBY
+wired_stable_cycles = 2
+auto_failback = true
+
+# 联动系统默认路由 metric，确保主备切换后整机流量真正走当前通道
+# 需要修改路由的权限（root 或相应 CAP_NET_ADMIN）
+manage_route_metric = true
+primary_route_metric = 100
+backup_route_metric = 600
+degraded_route_metric = 700
+
+# 登录前随机退避上限（秒），单/双通道均生效；双机共用出口时错峰登录，退避后
+# 先用 204 探针复核，若另一台已登录则跳过认证，避免并发双登。推荐台式机 check_interval=30、
+# 树莓派 check_interval=60，并配置 login_jitter_seconds=5
+login_jitter_seconds = 0
+
+# 普通冷却与封禁指数退避（秒），分别受上限约束
+cooldown_seconds = 120
+max_cooldown_seconds = 600
+ban_cooldown_seconds = 900
+max_ban_cooldown_seconds = 3600
+
+# 本段所有键均可用同名 NAU_FAILOVER_* 环境变量覆盖，例如
+# NAU_FAILOVER_BACKUP_IFACE=wlan0。use_proxy=true 时安全退回单通道。
+# Windows 专用 disconnect_wlan_when_wired_healthy / allow_override_other_ssid
+# 在 Linux 上会被忽略并记录 WARN。

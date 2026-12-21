@@ -195,6 +195,52 @@ def test_is_online_static_marker_not_used(fake_transport):
         assert '1.htm' not in c['url']
 
 
+@pytest.mark.parametrize("target", ["192.168.2.10", "192.168.2.20", "172.16.3.4"])
+def test_is_online_nat_private_target_accepts_wan_row(fake_transport, target):
+    import nau_core
+    wan_row = online_row("10.100.104.68", "aabbccddeeff")
+    fake_transport.add("/online_list", body=jsonp({
+        "result": 1, "total": 1, "list": [wan_row]}))
+
+    online, row, reason = nau_core.is_online(target, transport=fake_transport)
+
+    assert online is True
+    assert row["online_ip"] == "10.100.104.68"
+    assert "NAT 出口在线" in reason
+    assert "10.100.104.68" in reason and target in reason
+    assert fake_transport.calls_matching("/online_list")[0]["source_ip"] == target
+
+
+def test_is_online_nat_total_without_rows_means_online(fake_transport):
+    import nau_core
+    fake_transport.add("/online_list", body=jsonp({
+        "result": 1, "total": 1, "list": []}))
+    online, row, reason = nau_core.is_online("192.168.2.20", transport=fake_transport)
+    assert online is True
+    assert row is None
+    assert "NAT 出口在线" in reason
+
+
+def test_is_online_direct_campus_target_still_requires_exact_ip(fake_transport):
+    import nau_core
+    fake_transport.add("/online_list", body=jsonp({
+        "result": 1, "total": 1,
+        "list": [online_row("10.100.104.68", "aabbccddeeff")]}))
+    online, row, reason = nau_core.is_online("10.200.3.4", transport=fake_transport)
+    assert online is False
+    assert row is None
+    assert "不含目标" in reason
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("192.168.2.20", True), ("172.31.255.254", True),
+    ("10.200.3.4", False), ("127.0.0.1", False), ("bad", False), ("", False),
+])
+def test_is_nat_private_ip_boundaries(value, expected):
+    import nau_core
+    assert nau_core._is_nat_private_ip(value) is expected
+
+
 # ---------------------------------------------------------------------------
 # 6. mac_for_ip（需求 6）
 # ---------------------------------------------------------------------------

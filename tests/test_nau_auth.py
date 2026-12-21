@@ -6,8 +6,10 @@
   9. 验证码重试每轮重取 execution token（F7）
   10. 代理开关真正作用于 session
 """
+import base64
 import os
 import sys
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -114,6 +116,7 @@ class FakeCasSession:
         self.counter = 0
         self.get_count = 0
         self.posts = []
+        self.post_urls = []
         self.headers = {}
         self.cookies = _FakeCookies()
         self.proxies = {}
@@ -137,6 +140,7 @@ class FakeCasSession:
     def post(self, url, data=None, **kw):
         data = data or {}
         self.posts.append(dict(data))
+        self.post_urls.append(url)
         used = data.get('execution')
         # 只有本轮最新 token 且达到次数才成功
         ok = (used == self._current_token
@@ -261,3 +265,160 @@ def test_ensure_online_short_circuits_when_online(monkeypatch):
     res = nau_auth.ensure_online(cfg, source_ip='10.0.0.9')
     assert res.ok is True
     assert called == []
+
+
+# ---------------------------------------------------------------------------
+# NAT WAN IP 反射与 CASTGC 后的 OAuth 补跳
+# ---------------------------------------------------------------------------
+
+
+class PortalPageSession:
+    def __init__(self, html, error=None):
+        self.html = html
+        self.error = error
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        if self.error:
+            raise self.error
+        return _FakeResp(self.html, url)
+
+
+@pytest.mark.parametrize('html', [
+    "<script>var v4ip='10.100.104.68';</script>",
+    '<script>var v4ip="10.100.104.68";</script>',
+    '<script>var v4ip = "10.100.104.68";</script>',
+])
+def test_detect_portal_wan_ip_extracts_v4ip(html):
+    import nau_auth
+    session = PortalPageSession(html)
+    assert nau_auth.detect_portal_wan_ip(
+        '10.255.252.12', session=session, source_ip='192.168.2.20') == '10.100.104.68'
+    assert session.calls == [('http://10.255.252.12/', {'timeout': 5})]
+
+
+@pytest.mark.parametrize('html', [
+    "v4ip='192.168.2.20'",
+    "ss5='172.16.1.2'",
+    'wlanuserip="127.0.0.1"',
+    "v4ip='999.1.2.3'",
+    '<html>no address</html>',
+])
+def test_detect_portal_wan_ip_rejects_invalid_or_private(html):
+    import nau_auth
+    assert nau_auth.detect_portal_wan_ip(
+        '10.255.252.12', session=PortalPageSession(html)) == ''
+
+
+def test_detect_portal_wan_ip_swallows_request_errors():
+    import nau_auth
+    assert nau_auth.detect_portal_wan_ip(
+        '10.255.252.12', session=PortalPageSession('', TimeoutError('timeout'))) == ''
+
+
+class NatCasSession(FakeCasSession):
+    """NAT 门户回显 WAN IP；CAS POST 可停在未落 eportal 的页面。"""
+
+    def __init__(self, portal_html, post_final_url,
+                 retry_final_url='http://10.255.252.12:801/eportal/portal/oauth/login?code=ok'):
+        super().__init__(succeed_on_attempt=1)
+        self.portal_url = 'http://10.255.252.12/'
+        self.portal_html = portal_html
+        self.post_final_url = post_final_url
+        self.retry_final_url = retry_final_url
+        self.ticketed = False
+        self.retry_url = ''
+        self.get_calls = []
+
+    def get(self, url, **kw):
+        self.get_calls.append((url, kw))
+        if url == self.portal_url:
+            return _FakeResp(self.portal_html, url)
+        if self.ticketed:
+            self.retry_url = url
+            return _FakeResp('', self.retry_final_url)
+        return super().get(url, **kw)
+
+    def post(self, url, data=None, **kw):
+        response = super().post(url, data=data, **kw)
+        if 'CASTGC' in self.cookies.get_dict():
+            self.ticketed = True
+            return _FakeResp('ok', self.post_final_url)
+        return response
+
+
+def _state_from_login_url(login_url):
+    service = parse_qs(urlsplit(login_url).query)['service'][0]
+    state = parse_qs(urlsplit(service).query)['state'][0]
+    return base64.b64decode(state).decode()
+
+
+def test_nat_login_uses_wan_state_ip_but_binds_online_check_to_private_ip(monkeypatch):
+    import nau_auth
+    import nau_core
+    _patch_auth_deps(monkeypatch)
+    monkeypatch.setattr(nau_auth, '_local_ipv6_for',
+                        lambda ip: '2001:db8::20', raising=False)
+    online_calls = []
+
+    def check_online(ip, *, source_ip=None):
+        online_calls.append((ip, source_ip))
+        return True, None, 'ok'
+
+    monkeypatch.setattr(nau_core, 'is_online', check_online)
+    fake = NatCasSession("v4ip='10.100.104.68'", 'https://cas.nau.edu.cn/authserver/login')
+    cfg = nau_auth.AuthConfig(username='u', password='p')
+
+    result = nau_auth.login(cfg, source_ip='192.168.2.20', session_factory=lambda: fake)
+
+    assert result.ok is True
+    state = _state_from_login_url(fake.post_urls[0])
+    assert '|10.100.104.68||' in state
+    assert '192.168.2.20' not in state
+    assert '2001:db8::20' not in state
+    assert result.detail['source_ip'] == '192.168.2.20'
+    assert result.detail['state_ip'] == '10.100.104.68'
+    assert result.detail['state_ipv6'] == ''
+    assert online_calls == [('10.100.104.68', '192.168.2.20')]
+    assert result.detail['landed_eportal'] is True
+    assert len([url for url, kw in fake.get_calls
+                if url == fake.retry_url and kw.get('allow_redirects') is True]) == 1
+
+
+def test_castgc_retries_oauth_once_and_reports_final_url_when_still_offline(monkeypatch):
+    import nau_auth
+    _patch_auth_deps(monkeypatch)
+    monkeypatch.setattr(nau_auth, '_local_ipv6_for', lambda ip: '', raising=False)
+    monkeypatch.setattr(nau_auth, '_is_online', lambda *args, **kwargs: (False, 'offline'))
+    final_url = 'http://10.255.252.12:801/eportal/portal/oauth/login?code=unconfirmed'
+    fake = NatCasSession("v4ip='10.100.104.68'", 'https://cas.nau.edu.cn/authserver/login',
+                         retry_final_url=final_url)
+    cfg = nau_auth.AuthConfig(username='u', password='p')
+
+    result = nau_auth.login(cfg, source_ip='192.168.2.20', session_factory=lambda: fake)
+
+    assert result.ok is True
+    assert result.detail['verified'] is False
+    assert result.detail['final_url'] == final_url
+    assert result.detail['landed_eportal'] is True
+    assert final_url in result.detail['verify_reason']
+    assert fake.retry_url == fake.post_urls[0]
+    retry_calls = [kw for url, kw in fake.get_calls
+                   if url == fake.retry_url and kw.get('allow_redirects') is True]
+    assert retry_calls == [{'timeout': 15, 'allow_redirects': True}]
+
+
+def test_nat_login_falls_back_to_private_state_when_wan_probe_fails(monkeypatch):
+    import nau_auth
+    _patch_auth_deps(monkeypatch)
+    monkeypatch.setattr(nau_auth, '_local_ipv6_for', lambda ip: '', raising=False)
+    monkeypatch.setattr(nau_auth, '_is_online', lambda *args, **kwargs: (False, 'offline'))
+    fake = NatCasSession("v4ip='192.168.2.20'", 'http://10.255.252.12/3.htm')
+    cfg = nau_auth.AuthConfig(username='u', password='p')
+
+    result = nau_auth.login(cfg, source_ip='192.168.2.20', session_factory=lambda: fake)
+
+    assert '|192.168.2.20||' in _state_from_login_url(fake.post_urls[0])
+    assert result.detail['state_ip'] == '192.168.2.20'
+    assert fake.retry_url == ''

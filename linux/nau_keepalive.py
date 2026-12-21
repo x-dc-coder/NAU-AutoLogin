@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-南京审计大学校园网门户保活守护 (Linux, 树莓派单无线链路)
+南京审计大学校园网门户保活守护 (Linux, 单/双通道)
 Project: NAU-AutoLogin
 Location: linux/nau_keepalive.py
 
-场景: 树莓派 dc-pi 等单 wlan0 链路设备 (SSID i-NAU)。双网卡切换、AP 优选、
-Win32 单实例互斥体均为 Windows 场景专属, 此处不涉及; 单实例由 systemd 保证。
+场景: 树莓派 dc-pi 等设备，可运行单无线链路，也可配置有线/无线双通道故障转移；
+双通道模式联动默认路由 metric，并支持登录前错峰复核。AP 优选与 Win32 单实例
+互斥体为 Windows 专属，此处不涉及；单实例由 systemd 保证。
 
 职责链:
   探测外网 (204 探针超时/被门户劫持 => 视为疑似掉线)
@@ -40,7 +41,12 @@ import sys
 import os
 import time
 import enum
+import ipaddress
+import random
+import re
 import socket
+import struct
+import subprocess
 import argparse
 import configparser
 import http.client
@@ -118,6 +124,39 @@ class CycleResult(enum.Enum):
 
 
 @dataclass(frozen=True, **_DATACLASS_SLOTS)
+class LoginOutcome:
+    """CAS 登录结果与门户复核结论；verified=None 表示未能确认。"""
+    ok: bool = False
+    message: str = ""
+    skipped: bool = False
+    verified: object = None
+    verify_reason: str = ""
+
+
+@dataclass(frozen=True, **_DATACLASS_SLOTS)
+class FailoverSettings:
+    """双通道策略；enabled=False 时完整退回原有单通道逻辑。"""
+    enabled: bool = False
+    primary_iface: str = ""
+    backup_iface: str = ""
+    check_interval: int = DEFAULT_CHECK_INTERVAL
+    fail_threshold: int = 2
+    link_fail_threshold: int = 2
+    auth_fail_threshold: int = 2
+    wired_stable_cycles: int = 2
+    auto_failback: bool = True
+    cooldown_seconds: int = 120
+    max_cooldown_seconds: int = 600
+    ban_cooldown_seconds: int = 900
+    max_ban_cooldown_seconds: int = 3600
+    manage_route_metric: bool = True
+    primary_route_metric: int = 100
+    backup_route_metric: int = 600
+    degraded_route_metric: int = 700
+    login_jitter_seconds: float = 0.0
+
+
+@dataclass(frozen=True, **_DATACLASS_SLOTS)
 class Settings:
     """运行配置 (config.ini 策略参数 + .env 凭据, 解析后不可变)"""
     portal_ip: str
@@ -127,10 +166,12 @@ class Settings:
     password: str
     portal_api: str = DEFAULT_PORTAL_API
     detect_url_v6: str = DEFAULT_DETECT_URL_V6
+    iface: str = ""
     # 需求 1: 默认关闭代理 (本机 Clash 监听 127.0.0.1:7890, 内网门户不应走代理)
     use_proxy: bool = False
     # 需求 2: 验证码重试上限 (每次重试都重取 execution/salt, 见 nau_auth)
     max_captcha_retry: int = 15
+    failover: FailoverSettings = FailoverSettings()
 
 
 def log(level, msg):
@@ -207,6 +248,8 @@ def load_settings(config_path=None):
     detect_url_v6 = (os.environ.get("NAU_DETECT_URL_V6", "").strip()
                      or cfg.get("portal", "detect_url_v6", fallback="").strip()
                      or DEFAULT_DETECT_URL_V6)
+    iface = (os.environ.get("NAU_IFACE", "").strip()
+             or cfg.get("portal", "iface", fallback="").strip())
     interval = cfg.getint("portal", "check_interval", fallback=DEFAULT_CHECK_INTERVAL)
 
     # NAU_USE_PROXY 环境变量优先, 否则读 [cas] use_proxy (需求 1)
@@ -216,6 +259,8 @@ def load_settings(config_path=None):
     max_captcha_retry = cfg.getint("cas", "max_captcha_retry", fallback=15)
     if max_captcha_retry < 1:
         max_captcha_retry = 15
+
+    failover = _load_failover_settings(cfg, iface, use_proxy, max(MIN_CHECK_INTERVAL, interval))
 
     username = os.environ.get("NAU_USERNAME", "").strip()
     password = os.environ.get("NAU_PASSWORD", "").strip()
@@ -230,34 +275,204 @@ def load_settings(config_path=None):
         password=password,
         portal_api=portal_api,
         detect_url_v6=detect_url_v6,
+        iface=iface,
         use_proxy=use_proxy,
         max_captcha_retry=max_captcha_retry,
+        failover=failover,
     )
+
+
+def _load_failover_settings(cfg, iface, use_proxy, check_interval):
+    """解析可选 [failover] 与环境变量；非法配置安全关闭双通道。"""
+    invalid = []
+
+    def raw(key, default=""):
+        return os.environ.get("NAU_FAILOVER_" + key.upper(), "").strip() or \
+            cfg.get("failover", key, fallback=default).strip()
+
+    def number(key, default, minimum=1):
+        value = raw(key, str(default))
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            invalid.append(key)
+            log("WARN", f"failover.{key} 非法值 {value!r}，双通道安全关闭")
+            return default
+        return max(minimum, parsed)
+
+    def seconds(key, default):
+        value = raw(key, str(default))
+        try:
+            return max(0.0, float(value))
+        except (TypeError, ValueError):
+            invalid.append(key)
+            log("WARN", f"failover.{key} 非法值 {value!r}，双通道安全关闭")
+            return default
+
+    enabled = _parse_bool(raw("enabled", "false"))
+    primary = raw("primary_iface", "") or iface
+    backup = raw("backup_iface", "")
+    settings = FailoverSettings(
+        enabled=enabled,
+        primary_iface=primary,
+        backup_iface=backup,
+        check_interval=number("check_interval", check_interval, MIN_CHECK_INTERVAL),
+        fail_threshold=number("fail_threshold", 2),
+        link_fail_threshold=number("link_fail_threshold", 2),
+        auth_fail_threshold=number("auth_fail_threshold", 2),
+        wired_stable_cycles=number("wired_stable_cycles", 2),
+        auto_failback=_parse_bool(raw("auto_failback", "true"), True),
+        cooldown_seconds=number("cooldown_seconds", 120),
+        max_cooldown_seconds=max(number("cooldown_seconds", 120),
+                                 number("max_cooldown_seconds", 600)),
+        ban_cooldown_seconds=number("ban_cooldown_seconds", 900),
+        max_ban_cooldown_seconds=max(number("ban_cooldown_seconds", 900),
+                                     number("max_ban_cooldown_seconds", 3600)),
+        manage_route_metric=_parse_bool(raw("manage_route_metric", "true"), True),
+        primary_route_metric=number("primary_route_metric", 100),
+        backup_route_metric=number("backup_route_metric", 600),
+        degraded_route_metric=number("degraded_route_metric", 700),
+        login_jitter_seconds=seconds("login_jitter_seconds", 0),
+    )
+    for key in ("disconnect_wlan_when_wired_healthy", "allow_override_other_ssid"):
+        if cfg.has_option("failover", key):
+            log("WARN", f"[failover] {key} 是 Windows 特有配置，Linux 已忽略")
+    reason = ""
+    if not cfg.has_section("failover"):
+        reason = "[failover] 缺失"
+    elif not settings.enabled:
+        reason = "enabled=false"
+    elif not primary or not backup:
+        reason = "primary_iface/backup_iface 缺失 (主通道可继承 NAU_IFACE)"
+    elif primary == backup:
+        reason = "primary_iface 与 backup_iface 相同"
+    elif use_proxy:
+        reason = "use_proxy=true，双通道禁止经代理绑定源 IP"
+    elif invalid:
+        reason = "存在非法配置: " + ", ".join(invalid)
+    if reason:
+        if enabled or use_proxy:
+            level = "ERROR" if use_proxy else "WARN"
+            log(level, f"双通道安全回退到单通道: {reason}")
+        return FailoverSettings(
+            enabled=False, primary_iface=primary, backup_iface=backup,
+            check_interval=settings.check_interval,
+            login_jitter_seconds=settings.login_jitter_seconds)
+    log("INFO", f"双通道已启用: primary={primary} backup={backup}")
+    return settings
 
 
 # ==================== 链路探测 / 外网探针 / 认证 / 核验 ====================
 # 平台差异只允许出现在这一段: 本机出口 IP 探测、外网探针 (含 IPv6 补测)。
 # 判活一律走 nau_core.is_online, 认证一律走 nau_auth.login。
 
-def detect_local_ip(portal_ip):
-    """UDP connect 探测到门户的本机出口 IP (不发包); 无路由返回 None。
-    委托 nau_core.local_ip_for, 与 Windows 守护共用同一套实现。"""
-    if nau_core is None:
-        log("ERROR", f"nau_core 不可用, 无法探测本机出口 IP: {CORE_IMPORT_ERROR}")
+_VIRTUAL_IP_NETS: Final = (
+    ipaddress.ip_network("198.18.0.0/15"),   # RFC 2544 / Clash·Mihomo TUN & Fake-IP
+    ipaddress.ip_network("100.64.0.0/10"),   # RFC 6598 CGNAT / Tailscale
+    ipaddress.ip_network("127.0.0.0/8"),     # Loopback
+    ipaddress.ip_network("169.254.0.0/16"),  # Link-local
+)
+_VIRTUAL_IFACE_PREFIXES: Final = (
+    "lo", "tun", "tap", "utun", "wg", "tailscale", "meta", "mihomo", "clash",
+    "docker", "br-", "veth", "virbr", "zt", "ham",
+)
+
+
+def _is_virtual_ip(ip_str):
+    """判断 IPv4 是否属于 TUN/Fake-IP/Tailscale/回环等虚拟地址。"""
+    if not ip_str:
+        return True
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return any(addr in net for net in _VIRTUAL_IP_NETS)
+
+
+def _iface_ipv4(iface):
+    """Linux 下纯标准库通过 ioctl(SIOCGIFADDR) 读取指定网卡的 IPv4 地址。"""
+    if not iface:
         return None
     try:
-        local_ip = nau_core.local_ip_for(portal_ip)
-    except Exception as e:  # 任何异常都按"无链路"处理, 绝不能打断守护
-        log("WARN", f"获取本机出口 IP 失败: {e}")
+        import fcntl
+    except ImportError:
         return None
-    if not local_ip:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        ifreq = struct.pack("256s", iface.encode("utf-8")[:15])
+        res = fcntl.ioctl(sock.fileno(), 0x8915, ifreq)  # SIOCGIFADDR
+        return socket.inet_ntoa(res[20:24])
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def _find_physical_ipv4():
+    """扫描 /sys/class/net 物理网卡，避开 TUN/VPN 虚拟网卡并优先返回校园网 IP。"""
+    net_dir = Path("/sys/class/net")
+    if not net_dir.is_dir():
+        return None
+    candidates = []
+    for entry in sorted(net_dir.iterdir()):
+        name = entry.name
+        lower = name.lower()
+        if any(lower == p or lower.startswith(p) for p in _VIRTUAL_IFACE_PREFIXES):
+            continue
+        # 跳过虚拟设备（/sys/class/net/<iface>/device 不存在通常为虚拟网卡）
+        if not (entry / "device").exists():
+            continue
+        ip = _iface_ipv4(name)
+        if not ip or _is_virtual_ip(ip):
+            continue
+        # 优先级：无线/有线物理口优先，10.x 校园网内网段最优先
+        prio = (
+            0 if lower.startswith(("wlan", "wlp")) else (1 if lower.startswith(("eth", "enp", "eno")) else 2),
+            0 if ip.startswith("10.") else 1,
+        )
+        candidates.append((prio, name, ip))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][2]
+
+
+def detect_local_ip(portal_ip, iface=""):
+    """探测到门户的真实本机出口 IP；自动避开 TUN/VPN (如 198.18.0.1 / 100.64.x.x)。"""
+    if iface:
+        ip = _iface_ipv4(iface)
+        if ip and not _is_virtual_ip(ip):
+            return ip
+        log("WARN", f"指定网卡 {iface} 未获取到有效物理 IPv4 (ip={ip or '无'})")
+        return None
+
+    local_ip = None
+    if nau_core is None:
+        log("WARN", f"nau_core 不可用 ({CORE_IMPORT_ERROR})，尝试直接读取物理网卡 IP")
+    else:
+        try:
+            local_ip = nau_core.local_ip_for(portal_ip)
+        except Exception as e:  # 任何异常都按"无链路"处理, 绝不能打断守护
+            log("WARN", f"获取本机出口 IP 失败: {e}")
+
+    if local_ip and not _is_virtual_ip(local_ip):
+        return local_ip
+
+    phys_ip = _find_physical_ipv4()
+    if phys_ip:
+        if local_ip:
+            log("WARN", f"路由出口 {local_ip} 属虚拟/TUN 地址，已自动回落物理网卡 IP {phys_ip}")
+        return phys_ip
+
+    if local_ip:
+        log("WARN", f"路由出口 {local_ip} 属虚拟/TUN 地址且未找到可用物理网卡 IP")
+    else:
         log("WARN", "获取本机出口 IP 失败 (wlan 未连上或无到门户的路由)")
-        return None
-    return local_ip
+    return None
 
 
-def _ipv6_opener():
-    """构造强制 IPv6 的 opener: getaddrinfo 限定 AF_INET6, 不依赖解析器排序。
+def _ipv6_opener(source_ipv6=""):
+    """构造强制 IPv6 的 opener，可显式绑定同网卡全局 IPv6 源地址。
     仅支持 http:// 探针 (与 detect_url 默认一致); https 探针走系统默认解析。"""
     class _V6HTTPConnection(http.client.HTTPConnection):
         def connect(self):
@@ -265,8 +480,14 @@ def _ipv6_opener():
             family, socktype, proto, _canon, sockaddr = socket.getaddrinfo(
                 self.host, self.port or 80, socket.AF_INET6, socket.SOCK_STREAM)[0]
             sock = socket.socket(family, socktype, proto)
-            sock.settimeout(self.timeout)
-            sock.connect(sockaddr)
+            try:
+                sock.settimeout(self.timeout)
+                if source_ipv6:
+                    sock.bind((source_ipv6, 0))
+                sock.connect(sockaddr)
+            except BaseException:
+                sock.close()
+                raise
             self.sock = sock
 
     class _V6HTTPHandler(urllib.request.HTTPHandler):
@@ -277,7 +498,8 @@ def _ipv6_opener():
 
 
 def probe_internet(detect_url, portal_ip, *, timeout=PROBE_TIMEOUT,
-                   detect_url_v6="", source_ip=None):
+                   detect_url_v6="", source_ip=None, source_ipv6="",
+                   strict_source=False):
     """外网连通探测 (带重定向拦截): 204=通; 200 且正文无门户特征=通; 302/超时=不通。
     v4 优先; v4 失败且配置了 v6 探针时补测一次 IPv6。
     2026-11-19 实测 v4 上游 12%~14% 丢包而 v6 0 丢包, 单测 v4 会把
@@ -285,11 +507,11 @@ def probe_internet(detect_url, portal_ip, *, timeout=PROBE_TIMEOUT,
 
     返回 (ok, reason)。探针失败只是"疑似掉线", 调用方必须再用 online_list 复核。
     """
-    def _once(url, force_v6):
+    def _once(url, force_v6, ipv6_source=""):
         try:
             if force_v6:
                 req = urllib.request.Request(url, headers={"User-Agent": "NAU-AutoLogin/2.0"})
-                with _ipv6_opener().open(req, timeout=timeout) as resp:
+                with _ipv6_opener(source_ipv6=ipv6_source).open(req, timeout=timeout) as resp:
                     status = resp.getcode()
                     body = resp.read().decode("utf-8", errors="replace")
                     final_url = resp.geturl()
@@ -314,7 +536,18 @@ def probe_internet(detect_url, portal_ip, *, timeout=PROBE_TIMEOUT,
     ok, reason = _once(detect_url, False)
     if ok or not detect_url_v6:
         return ok, reason
-    ok6, reason6 = _once(detect_url_v6, True)
+    if strict_source:
+        if not source_ipv6:
+            if nau_core is None:
+                return False, f"{reason}; 严格源模式跳过 IPv6 补测 (nau_core 不可用)"
+            try:
+                source_ipv6 = nau_core.local_ipv6_for(source_ip) or ""
+            except Exception as exc:
+                source_ipv6 = ""
+                log("WARN", f"查询源 IPv4 {source_ip} 的同网卡 IPv6 失败: {exc}")
+        if not source_ipv6:
+            return False, f"{reason}; 严格源模式跳过 IPv6 补测 (源 {source_ip} 无同网卡 IPv6)"
+    ok6, reason6 = _once(detect_url_v6, True, source_ipv6)
     if ok6:
         return True, f"IPv4 不通 [{reason}] / IPv6 正常 [{reason6}]"
     return False, f"{reason}; IPv6 亦不通 [{reason6}]"
@@ -336,46 +569,52 @@ def build_auth_config(settings, portal_ip=None):
     )
 
 
-def portal_login(settings, local_ip):
-    """门户登录唯一入口: 进程内调用 nau_auth.login(cfg, source_ip=local_ip)。
+def portal_login_ex(settings, local_ip):
+    """结构化登录入口；所有认证与配置异常均转为 LoginOutcome。"""
+    def failed(message):
+        return LoginOutcome(ok=False, message=message)
 
-    source_ip 必须传 local_ip: 认证要在本机这个 IP 上完成 (门户按来源 IP 关联会话)。
-    返回 (ok, msg, already_online)。任何异常一律转成 (False, 原因, False), 不外抛。
-    """
     if nau_auth is None:
-        return False, f"CAS 认证模块不可用 (缺 nau_auth 或第三方依赖): {AUTH_IMPORT_ERROR}", False
+        return failed(f"CAS 认证模块不可用 (缺 nau_auth 或第三方依赖): {AUTH_IMPORT_ERROR}")
     if not local_ip:
-        return False, "未取得本机源 IP, 无法定向认证", False
+        return failed("未取得本机源 IP, 无法定向认证")
     try:
         cfg = build_auth_config(settings)
     except Exception as e:
-        return False, f"构建认证配置失败: {e}", False
+        return failed(f"构建认证配置失败: {e}")
     try:
         result = nau_auth.login(cfg, source_ip=local_ip)
-    except Exception as e:  # nau_auth.login 自身已兜底, 这里再兜一层保证守护存活
-        return False, f"CAS 认证调用异常: {e}", False
+    except Exception as e:
+        return failed(f"CAS 认证调用异常: {e}")
 
     ok = bool(getattr(result, "ok", False))
     msg = str(getattr(result, "msg", "") or "")
     detail = getattr(result, "detail", {}) or {}
     verified = detail.get("verified")
-    verify_reason = detail.get("verify_reason", "")
+    verify_reason = str(detail.get("verify_reason", "") or "")
     attempts = detail.get("attempts") or []
-
     if ok:
-        # already = 一次验证码都没提交就拿票且门户已确认在线 => 本来就在线, 不是本轮登录的功劳
-        already = verified is True and not attempts
         if verified is True:
-            return True, f"{msg}; 门户 online_list 已确认在线", already
-        if verified is False:
-            return True, f"{msg}; CAS 已取票但门户判活仍为离线 ({verify_reason})", False
-        return True, f"{msg}; 门户判活未确认 ({verify_reason or '查询失败'})", False
-
+            message = f"{msg}; 门户 online_list 已确认在线"
+        elif verified is False:
+            message = f"{msg}; CAS 已取票但门户判活仍为离线 ({verify_reason})"
+        else:
+            message = f"{msg}; 门户判活未确认 ({verify_reason or '查询失败'})"
+        return LoginOutcome(ok=True, message=message, verified=verified,
+                            skipped=verified is True and not attempts,
+                            verify_reason=verify_reason)
     last_reason = ""
     if attempts:
         last_reason = str(attempts[-1].get("reason", ""))
     suffix = f"; 末次原因: {last_reason}" if last_reason else ""
-    return False, f"{msg}{suffix}", False
+    return LoginOutcome(ok=False, message=f"{msg}{suffix}", verified=False,
+                        verify_reason=last_reason or verify_reason)
+
+
+def portal_login(settings, local_ip):
+    """兼容包装：保留原有 (ok, msg, already_online) 三元组签名。"""
+    outcome = portal_login_ex(settings, local_ip)
+    return outcome.ok, outcome.message, outcome.skipped
 
 
 def verify_portal_session(settings, local_ip):
@@ -394,10 +633,369 @@ def verify_portal_session(settings, local_ip):
     return f"门户 online_list 暂未出现 {local_ip} (可能有同步延迟, 以下一周期为准): {reason}"
 
 
-def probe_internet_reason(settings, local_ip):
+def probe_internet_reason(settings, local_ip, *, source_ipv6="", strict_source=False):
     """按 Settings 发起一次外网探针, 返回 (ok, reason)。"""
     return probe_internet(settings.detect_url, settings.portal_ip,
-                          detect_url_v6=settings.detect_url_v6, source_ip=local_ip)
+                          detect_url_v6=settings.detect_url_v6, source_ip=local_ip,
+                          source_ipv6=source_ipv6, strict_source=strict_source)
+
+
+def _login_with_jitter(settings, local_ip, *, sleep_fn=None, random_fn=None):
+    """登录前错峰并复核 204；另一台已登录时不消耗登录配额。"""
+    jitter = settings.failover.login_jitter_seconds
+    if jitter <= 0:
+        return portal_login_ex(settings, local_ip)
+    delay = (random_fn or random.uniform)(0, jitter)
+    log("INFO", f"登录错峰退避 {delay:.2f}s: ip={local_ip}")
+    (sleep_fn or time.sleep)(delay)
+    ok, reason = probe_internet_reason(settings, local_ip)
+    if ok:
+        return LoginOutcome(ok=True, verified=True, skipped=True,
+                            message=f"错峰复核已外网连通，跳过登录 ({reason})")
+    return portal_login_ex(settings, local_ip)
+
+
+# ==================== 双通道故障转移 ====================
+
+def _run_route_command(cmd):
+    """执行只读/替换默认路由命令；失败转为可记录的 RuntimeError。"""
+    completed = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, timeout=5, check=False)
+    if completed.returncode:
+        raise RuntimeError((completed.stderr or completed.stdout or "ip 命令失败").strip())
+    return completed.stdout or ""
+
+
+def apply_route_metrics(active_iface, standby_iface, *, active_metric, standby_metric):
+    """仅替换两个指定网卡的默认路由 metric；无默认网关或权限不足时告警。"""
+    try:
+        output = _run_route_command(["ip", "route", "show", "default"])
+    except Exception as exc:
+        log("WARN", f"读取默认路由失败，保持系统路由不变: {exc}")
+        return False
+
+    gateways = {}
+    old_metrics = {}
+    for line in output.splitlines():
+        dev = re.search(r"(?:^|\s)dev\s+(\S+)", line)
+        gateway = re.search(r"(?:^|\s)via\s+(\S+)", line)
+        old_m = re.search(r"(?:^|\s)metric\s+(\d+)", line)
+        if dev and gateway:
+            ifname = dev.group(1)
+            gateways[ifname] = gateway.group(1)
+            if old_m:
+                old_metrics.setdefault(ifname, set()).add(old_m.group(1))
+
+    ok = True
+    for iface, metric in ((active_iface, active_metric), (standby_iface, standby_metric)):
+        if not iface:
+            continue
+        gateway = gateways.get(iface)
+        if not gateway:
+            log("WARN", f"网卡 {iface} 无 IPv4 默认网关，跳过路由 metric 调整")
+            continue
+        target_m = str(metric)
+        try:
+            _run_route_command(["ip", "route", "replace", "default",
+                                "via", gateway, "dev", iface, "metric", target_m])
+            # replace 对不同 metric 不会自动删除旧条目，清理残留避免双条 default 路由
+            for prev_m in sorted(old_metrics.get(iface, set())):
+                if prev_m != target_m:
+                    try:
+                        _run_route_command(["ip", "route", "del", "default",
+                                            "dev", iface, "metric", prev_m])
+                    except Exception as exc:
+                        ok = False
+                        log("WARN", f"清理网卡 {iface} 旧默认路由 metric {prev_m} 失败: {exc}")
+            log("INFO", f"路由 metric 已更新: {iface}={metric}")
+        except Exception as exc:
+            ok = False
+            log("WARN", f"调整网卡 {iface} 路由 metric 失败: {exc}")
+    return ok
+
+
+class ChannelState(enum.Enum):
+    DOWN = "down"
+    STANDBY = "standby"
+    PROBING = "probing"
+    ACTIVE = "active"
+    COOLDOWN = "cooldown"
+    BANNED = "banned"
+
+
+@dataclass(**_DATACLASS_SLOTS)
+class Channel:
+    role: str
+    iface: str
+    ip: str = ""
+    state: ChannelState = ChannelState.STANDBY
+    fail_streak: int = 0
+    link_fail_streak: int = 0
+    auth_fail_streak: int = 0
+    cooldown_streak: int = 0
+    ban_streak: int = 0
+    cooldown_until: float = 0.0
+    ban_until: float = 0.0
+    stable_cycles: int = 0
+
+
+class FailoverController:
+    """纯内存双通道控制器；不读写 HOME 状态文件。"""
+
+    LOGIN_WINDOW_SECONDS = 600
+    MAX_LOGINS_PER_WINDOW = 5
+
+    def __init__(self, settings, now_fn=time.monotonic, route_fn=apply_route_metrics,
+                 sleep_fn=time.sleep, random_fn=random.uniform):
+        self.settings = settings
+        self.policy = settings.failover
+        self.now_fn = now_fn
+        self.route_fn = route_fn
+        self.sleep_fn = sleep_fn
+        self.random_fn = random_fn
+        self.now = float(now_fn())
+        self.login_times = []
+        self.channels = {
+            "primary": Channel("primary", self.policy.primary_iface,
+                                state=ChannelState.PROBING),
+            "backup": Channel("backup", self.policy.backup_iface),
+        }
+        self.active_role = "primary"
+
+    def _refresh_ips(self):
+        for channel in self.channels.values():
+            channel.ip = _iface_ipv4(channel.iface) or ""
+            if channel.ip and not _is_virtual_ip(channel.ip):
+                continue
+            if channel.ip:
+                log("WARN", f"通道 {channel.iface} IPv4 {channel.ip} 属虚拟地址，按无链路处理")
+            channel.ip = ""
+
+    def _expire(self, channel):
+        if channel.state is ChannelState.COOLDOWN and channel.cooldown_until <= self.now:
+            channel.state = ChannelState.STANDBY
+        if channel.state is ChannelState.BANNED and channel.ban_until <= self.now:
+            channel.state = ChannelState.STANDBY
+
+    def _candidate(self):
+        for role in ("backup", "primary"):
+            if role == self.active_role:
+                continue
+            channel = self.channels[role]
+            self._expire(channel)
+            if channel.ip and channel.state is ChannelState.STANDBY:
+                return channel
+        return None
+
+    def _enter_cooldown(self, channel, banned=False):
+        if banned:
+            channel.ban_streak += 1
+            delay = min(self.policy.ban_cooldown_seconds * (2 ** (channel.ban_streak - 1)),
+                        self.policy.max_ban_cooldown_seconds)
+            channel.ban_until = self.now + delay
+            channel.state = ChannelState.BANNED
+            log("WARN", f"通道 {channel.iface} 判定封禁，退避 {delay}s (连续 {channel.ban_streak} 次)")
+        else:
+            channel.cooldown_streak += 1
+            delay = min(self.policy.cooldown_seconds * (2 ** (channel.cooldown_streak - 1)),
+                        self.policy.max_cooldown_seconds)
+            channel.cooldown_until = self.now + delay
+            channel.state = ChannelState.COOLDOWN
+            log("WARN", f"通道 {channel.iface} 进入冷却，退避 {delay}s (连续 {channel.cooldown_streak} 次)")
+        channel.stable_cycles = 0
+
+    def _activate(self, channel):
+        channel.state = ChannelState.ACTIVE
+        channel.fail_streak = channel.link_fail_streak = channel.auth_fail_streak = 0
+        channel.cooldown_streak = channel.ban_streak = 0
+        channel.cooldown_until = channel.ban_until = 0.0
+        self.active_role = channel.role
+        if self.policy.manage_route_metric and self.route_fn is not None:
+            standby = self.channels["backup" if channel.role == "primary" else "primary"]
+            active_metric = (self.policy.primary_route_metric if channel.role == "primary"
+                             else self.policy.backup_route_metric)
+            try:
+                self.route_fn(channel.iface, standby.iface,
+                              active_metric=active_metric,
+                              standby_metric=self.policy.degraded_route_metric)
+            except Exception as exc:
+                log("WARN", f"应用路由 metric 异常，继续使用源 IP 绑定通道: {exc}")
+        log("INFO", f"当前通道切换为 {channel.role}={channel.iface} (ip={channel.ip})")
+
+    def _switch_from_active(self, banned=False):
+        old = self.channels[self.active_role]
+        self._enter_cooldown(old, banned=banned)
+        candidate = self._candidate()
+        if candidate is None:
+            log("ERROR", f"无可用备用通道，保留 active_role={self.active_role}")
+            return False
+        event, _reason = self._attempt(candidate, allow_login=True)
+        if event in ("ONLINE_OK", "LOGIN_OK"):
+            self._activate(candidate)
+            return True
+        self._enter_cooldown(candidate, banned=event == "LOGIN_BANNED")
+        return False
+
+    def _check_route(self, channel):
+        if nau_core is None:
+            return
+        dev = nau_core.route_dev_for(self.settings.portal_ip, source_ip=channel.ip)
+        if dev and dev != channel.iface:
+            log("WARN", f"通道 {channel.iface} 源 IP {channel.ip} 的路由网卡为 {dev}，"
+                        "可能串通道；所有请求仍显式绑定源 IP")
+
+    def _login(self, channel):
+        self.login_times = [stamp for stamp in self.login_times
+                            if stamp > self.now - self.LOGIN_WINDOW_SECONDS]
+        if len(self.login_times) >= self.MAX_LOGINS_PER_WINDOW:
+            log("WARN", f"全局登录窗口熔断: {self.LOGIN_WINDOW_SECONDS // 60} 分钟内已达 {self.MAX_LOGINS_PER_WINDOW} 次外层登录，本轮跳过认证")
+            return LoginOutcome(ok=False, skipped=True, verified=False,
+                                message="全局登录窗口熔断")
+        outcome = _login_with_jitter(
+            self.settings, channel.ip, sleep_fn=self.sleep_fn, random_fn=self.random_fn)
+        if not outcome.skipped:
+            self.login_times.append(self.now)
+        return outcome
+
+    def _attempt(self, channel, allow_login):
+        """返回观测类别与原因；只有 PROBING/ACTIVE 允许执行 CAS 登录。"""
+        if not channel.ip:
+            return "LINK_DOWN", "无有效物理 IPv4"
+        self._check_route(channel)
+        ok, reason = probe_internet_reason(
+            self.settings, channel.ip, strict_source=True)
+        if ok:
+            channel.fail_streak = channel.link_fail_streak = channel.auth_fail_streak = 0
+            log("INFO", f"外网连通: {channel.iface} ip={channel.ip} ({reason})")
+            return "ONLINE_OK", reason
+
+        portal_online = False
+        if nau_core is None:
+            log("WARN", f"外网探测失败且 nau_core 不可用，无法复核: {reason}")
+        else:
+            try:
+                portal_online, _row, check_reason = nau_core.is_online(
+                    channel.ip, api_base=self.settings.portal_api, source_ip=channel.ip)
+            except Exception as exc:
+                log("WARN", f"门户复核查询失败 [{exc}]，按疑似掉线处理")
+            else:
+                if portal_online:
+                    channel.fail_streak += 1
+                    channel.link_fail_streak = channel.auth_fail_streak = 0
+                    log("INFO", f"UPSTREAM_DEGRADED 上游劣化: {channel.iface} 门户仍在线"
+                                f" ({check_reason})，本轮不重复登录；失败 {channel.fail_streak}/"
+                                f"{self.policy.fail_threshold}")
+                    return "UPSTREAM_DEGRADED", check_reason
+        if not allow_login:
+            return "NEED_LOGIN", reason
+        outcome = self._login(channel)
+        if outcome.ok and outcome.verified is True:
+            channel.fail_streak = channel.link_fail_streak = channel.auth_fail_streak = 0
+            if outcome.skipped:
+                log("INFO", f"外网连通，门户判定已在线，跳过登录: {outcome.message}")
+                return "ONLINE_OK", outcome.message
+            else:
+                log("INFO", f"门户登录成功: {outcome.message}")
+            return "LOGIN_OK", outcome.message
+        channel.fail_streak = channel.link_fail_streak = 0
+        channel.auth_fail_streak += 1
+        log("ERROR", f"门户登录未确认成功: {outcome.message}；认证失败 "
+                     f"{channel.auth_fail_streak}/{self.policy.auth_fail_threshold}")
+        if outcome.ok and outcome.verified is False:
+            if channel.auth_fail_streak >= self.policy.auth_fail_threshold:
+                return "LOGIN_BANNED", outcome.verify_reason or outcome.message
+        elif channel.auth_fail_streak >= self.policy.auth_fail_threshold:
+            return "LOGIN_FAIL", outcome.message
+        return "AUTH_FAIL", outcome.message
+
+    def run_once(self):
+        self.now = float(self.now_fn())
+        self._refresh_ips()
+        active = self.channels[self.active_role]
+        was_waiting = active.state in (ChannelState.COOLDOWN, ChannelState.BANNED)
+        self._expire(active)
+        if active.state in (ChannelState.COOLDOWN, ChannelState.BANNED):
+            candidate = self._candidate()
+            if candidate is not None:
+                event, _reason = self._attempt(candidate, allow_login=True)
+                if event in ("ONLINE_OK", "LOGIN_OK"):
+                    self._activate(candidate)
+                    return True
+                self._enter_cooldown(candidate, banned=event == "LOGIN_BANNED")
+            return False
+        if was_waiting and active.state is ChannelState.STANDBY:
+            active.state = ChannelState.PROBING
+
+        # 备通道工作时独立评估主通道，健康达到防抖周期后才试切换。
+        primary = self.channels["primary"]
+        self._expire(primary)
+        if self.active_role == "backup" and primary.state is ChannelState.STANDBY and primary.ip:
+            event, _reason = self._attempt(primary, allow_login=False)
+            if event == "ONLINE_OK":
+                primary.stable_cycles += 1
+                if self.policy.auto_failback:
+                    if primary.stable_cycles < self.policy.wired_stable_cycles:
+                        log("INFO", f"主通道健康防抖 {primary.stable_cycles}/"
+                                    f"{self.policy.wired_stable_cycles}，保持备通道 ACTIVE")
+                    else:
+                        event, _reason = self._attempt(primary, allow_login=True)
+                        if event in ("ONLINE_OK", "LOGIN_OK"):
+                            self._activate(primary)
+                            self.channels["backup"].state = ChannelState.STANDBY
+                            self.channels["backup"].stable_cycles = 0
+                            return True
+                        self._enter_cooldown(primary, banned=event == "LOGIN_BANNED")
+                        log("WARN", "主通道试切换失败，备通道保持 ACTIVE")
+                else:
+                    primary.stable_cycles = 0
+            else:
+                primary.stable_cycles = 0
+
+        allow_login = active.state in (ChannelState.PROBING, ChannelState.ACTIVE)
+        event, reason = self._attempt(active, allow_login=allow_login)
+        if event in ("ONLINE_OK", "LOGIN_OK"):
+            if active.state is not ChannelState.ACTIVE:
+                self._activate(active)
+            else:
+                active.cooldown_streak = active.ban_streak = 0
+                active.cooldown_until = active.ban_until = 0.0
+            return True
+        if event == "LINK_DOWN":
+            active.link_fail_streak += 1
+            if active.link_fail_streak < self.policy.link_fail_threshold:
+                log("WARN", f"LINK_DOWN {active.iface} 断链 {active.link_fail_streak}/"
+                            f"{self.policy.link_fail_threshold}，保持当前通道")
+                return False
+        elif event == "UPSTREAM_DEGRADED":
+            if active.fail_streak < self.policy.fail_threshold:
+                return False
+        elif event == "AUTH_FAIL":
+            return False
+        if event in ("LINK_DOWN", "UPSTREAM_DEGRADED"):
+            log("WARN", f"通道 {active.iface} 达到故障阈值 ({event}: {reason})，切换备通道")
+        return self._switch_from_active(banned=event == "LOGIN_BANNED")
+
+
+def run_failover_once(settings):
+    """双通道单轮检测；任一通道健康或登录成功返回 True。"""
+    if nau_core is None or nau_auth is None:
+        log("ERROR", f"双通道依赖缺失: core={CORE_IMPORT_ERROR} auth={AUTH_IMPORT_ERROR}")
+        return False
+    return FailoverController(settings).run_once()
+
+
+def run_failover_daemon(settings):
+    interval = settings.failover.check_interval
+    controller = FailoverController(settings)
+    log("INFO", f"双通道守护启动: primary={settings.failover.primary_iface} "
+                f"backup={settings.failover.backup_iface} interval={interval}s")
+    while True:
+        try:
+            healthy = controller.run_once()
+        except Exception as exc:
+            log("ERROR", f"双通道周期异常: {exc!r}")
+            healthy = False
+        time.sleep(interval if healthy else MIN_CHECK_INTERVAL)
 
 
 # ==================== 守护主循环 ====================
@@ -413,7 +1011,7 @@ def run_cycle(settings):
 
     返回 CycleResult。
     """
-    local_ip = detect_local_ip(settings.portal_ip)
+    local_ip = detect_local_ip(settings.portal_ip, iface=settings.iface)
     if local_ip is None:
         return CycleResult.NO_LINK
 
@@ -440,21 +1038,24 @@ def run_cycle(settings):
                 return CycleResult.ONLINE
 
     log("WARN", f"外网探测失败 [{reason}] (ip={local_ip}), 门户确认不在线, 尝试门户登录...")
-    login_ok, login_msg, already = portal_login(settings, local_ip)
+    outcome = _login_with_jitter(settings, local_ip)
+    login_ok, login_msg, already = outcome.ok, outcome.message, outcome.skipped
     if not login_ok:
         log("ERROR", f"门户登录失败: {login_msg}")
         return CycleResult.LOGIN_FAIL
     if already:
-        log("INFO", f"门户判定已在线, 跳过登录: {login_msg}")
-        return CycleResult.ALREADY_ONLINE
+        log("INFO", f"外网连通，门户判定已在线, 跳过登录: {login_msg}")
+        return CycleResult.ONLINE
     log("INFO", f"门户登录成功: {login_msg}")
     log("INFO", verify_portal_session(settings, local_ip))
     return CycleResult.LOGIN_OK
 
 
 def run_daemon(settings):
-    """守护循环: 正常按 check_interval 保活; 登录失败指数退避 (上限 300s);
-    无链路 (wlan 未关联) 以 5s 快速重查。"""
+    """按配置分派单通道或双通道守护循环。"""
+    if settings.failover.enabled:
+        return run_failover_daemon(settings)
+    # 单通道: 正常按 check_interval 保活，登录失败指数退避，无链路快速重查。
     interval = settings.check_interval
     backoff = interval
     cycles = 0
@@ -506,6 +1107,12 @@ def main(argv=None):
         return 2
     if args.once:
         try:
+            if settings.failover.enabled:
+                ok = run_failover_once(settings)
+                log("INFO" if ok else "ERROR",
+                    "单轮双通道检测通过: 至少一条通道健康或登录成功" if ok
+                    else "单轮双通道检测未通过: 全部通道失败")
+                return 0 if ok else 1
             result = run_cycle(settings)
         except Exception as exc:  # 单轮模式不允许抛栈: install.sh 只看退出码与日志
             log("ERROR", f"单轮检测异常: {exc!r}")

@@ -248,13 +248,43 @@ python "$env:USERPROFILE\.nau-autologin\sessions.py" -w
 
 ## 七、Linux 部署（树莓派 dc-pi / i-NAU 门户保活）
 
-面向树莓派等单 `wlan0` 链路设备的**最小保活守护**：`探测外网（204 探针超时 / 被 302 劫持到门户 = 掉线）→ CAS OAuth 登录 → 按 `check_interval` 周期保活`。被踢下线（如手动 kick 自身 IP）后一个周期内自动重登。
+面向树莓派等设备的**最小保活守护**：默认保持单 `wlan0` 链路行为（`探测外网 → CAS OAuth 登录 → 按 check_interval 周期保活`）；也可显式开启 Linux 有线/无线双通道故障转移。被踢下线（如手动 kick 自身 IP）后一个周期内自动重登。
 
 核心逻辑（HTTP、门户协议、判活、单会话注销）来自 `nau_core.py`，认证来自 `nau_auth.py`，
 与 Windows 守护**共用同一份实现**，没有第二套认证逻辑。`nau_core` 与守护进程为纯标准库，
 仅 `nau_auth` 的 CAS 登录需要 `requirements.txt` 中的第三方库。
 
-**明确不做**（Windows 场景专属）：双网卡故障转移、有线抢占、AP 优选、托盘/单实例互斥体、`sessions.py` 移植。
+Linux 双通道只做基于源 IP 绑定的故障转移与自动回切，不修改路由或防火墙规则。AP 优选、托盘/单实例互斥体与 `sessions.py` 移植仍属于其他平台场景。
+
+### 双通道故障转移（可选，默认关闭）
+
+在 `~/.nau-autologin/config.ini` 的 `[failover]` 段配置两块不同的物理网卡，例如主通道有线 `eth0`、备通道无线 `wlan0`：
+
+```ini
+[failover]
+enabled = true
+primary_iface = eth0
+backup_iface = wlan0
+check_interval = 30
+fail_threshold = 2
+link_fail_threshold = 2
+auth_fail_threshold = 2
+wired_stable_cycles = 2
+auto_failback = true
+cooldown_seconds = 120
+max_cooldown_seconds = 600
+ban_cooldown_seconds = 900
+max_ban_cooldown_seconds = 3600
+```
+
+- 主通道留空时继承 `[portal] iface` / `NAU_IFACE`。所有配置键均可用 `NAU_FAILOVER_*` 环境变量覆盖，例如 `NAU_FAILOVER_BACKUP_IFACE`。
+- 通道 IPv4 只从指定网卡读取并排除虚拟地址；探针、`online_list` 复核、CAS 登录全部绑定当前通道源 IP。IPv6 补测也绑定同网卡 IPv6，没有同网卡 IPv6 时跳过补测。
+- 外网探测失败先用 `online_list` 复核：门户在线判为 `UPSTREAM_DEGRADED`，不重复登录，连续达到 `fail_threshold` 才切换。断链连续达到 `link_fail_threshold` 才切换，避免偶发失败引起震荡。
+- 登录且门户复核确认在线才记录 `门户登录成功`。CAS 取票成功但连续复核离线达到 `auth_fail_threshold` 时判为通道封禁，立即切换；验证码等一般认证失败达到阈值后进入冷却。10 分钟内最多 5 次外层登录调用。
+- 冷却与封禁采用指数退避，分别受 `max_cooldown_seconds` / `max_ban_cooldown_seconds` 限制，到期前不参与候选或回切。
+- 开启 `auto_failback` 时，主通道连续健康 `wired_stable_cycles` 轮后试切换，备通道保持 `ACTIVE`；试切换失败时主通道冷却/封禁，备通道继续工作。关闭回切后主通道恢复为 `STANDBY`，仅在备通道故障时切换。
+- 状态全部保存在内存中，兼容 `ProtectHome=read-only`，不写 `$HOME` 状态文件。`--once` 任一通道健康或登录成功返回 0，全部失败返回 1。
+- `[failover]` 缺失、`enabled=false`、主/备网卡缺失或相同、`use_proxy=true` 时安全回退单通道并记录日志。Windows 专用键会被忽略并记录 WARN。单通道 `[portal] iface` / `NAU_IFACE` 行为保持不变。
 
 ### 认证方式（统一 CAS OAuth）
 

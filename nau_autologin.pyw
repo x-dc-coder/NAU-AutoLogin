@@ -248,6 +248,7 @@ def load_settings():
         "DISCONNECT_WLAN_WHEN_WIRED_HEALTHY": cfg.getboolean("failover", "disconnect_wlan_when_wired_healthy", fallback=True),
         "WIRED_STABLE_CYCLES": cfg.getint("failover", "wired_stable_cycles", fallback=2),
         "ALLOW_OVERRIDE_OTHER_SSID": cfg.getboolean("failover", "allow_override_other_ssid", fallback=False),
+        "MANAGE_ROUTE_METRIC": cfg.getboolean("failover", "manage_route_metric", fallback=True),
 
         # AP 优选
         "ENABLE_AP_OPTIMIZE": cfg.getboolean("ap_optimization", "enable_ap_optimize", fallback=True),
@@ -513,6 +514,36 @@ def get_all_adapters():
 # ==================== 静默执行与 WLAN 接口控制 ====================
 
 CREATE_NO_WINDOW = 0x08000000
+_INTERFACE_METRIC_STATE = {}
+
+
+def set_interface_metric(iface_name, metric, *, command_fn=None):
+    """设置 IPv4 接口 metric；成功值按接口去抖，权限/执行失败仅告警。"""
+    iface_name = str(iface_name or "").strip()
+    try:
+        metric = int(metric)
+    except (TypeError, ValueError):
+        log("WARN", f"非法接口 metric: iface={iface_name!r} metric={metric!r}")
+        return False
+    if not iface_name or not 1 <= metric <= 9999:
+        log("WARN", f"非法接口 metric: iface={iface_name!r} metric={metric}")
+        return False
+    if _INTERFACE_METRIC_STATE.get(iface_name) == metric:
+        return True
+    escaped_alias = iface_name.replace("'", "''")
+    script = (f"Set-NetIPInterface -InterfaceAlias '{escaped_alias}' "
+              f"-AddressFamily IPv4 -Metric {metric} -ErrorAction Stop | Out-Null")
+    try:
+        runner = command_fn or run_silent_cmd
+        rc, out = runner(["powershell", "-NoProfile", "-NonInteractive", "-Command", script])
+    except Exception as exc:
+        log("WARN", f"设置接口 metric 失败: iface={iface_name} metric={metric}: {exc}")
+        return False
+    if rc != 0:
+        log("WARN", f"设置接口 metric 失败: iface={iface_name} metric={metric}: {out}")
+        return False
+    _INTERFACE_METRIC_STATE[iface_name] = metric
+    return True
 
 def run_silent_cmd(cmd_list, timeout=8):
     """静默执行外部命令，杜绝控制台弹窗"""
@@ -1008,6 +1039,7 @@ def run_daemon():
     wired_stable_target = settings["WIRED_STABLE_CYCLES"]
     disconnect_wlan_on_wired = settings["DISCONNECT_WLAN_WHEN_WIRED_HEALTHY"]
     allow_override_other_ssid = settings["ALLOW_OVERRIDE_OTHER_SSID"]
+    manage_route_metric = settings["MANAGE_ROUTE_METRIC"]
 
     wired_healthy_cycles = 0
     wired_query_err_count = 0
@@ -1080,6 +1112,10 @@ def run_daemon():
                 backoff = check_interval
                 log("INFO", "WIRED OK (ip=%s, stable_cycles=%d/%d)" % (
                     eth_info["ip"], wired_healthy_cycles, wired_stable_target))
+                if manage_route_metric:
+                    set_interface_metric(eth_name, 25)
+                    if wlan_info["state"] == "connected":
+                        set_interface_metric(wlan_name, 40)
 
                 # IP 交接清理: 有线 IP 变更后, 定向下线旧 IP 的残留门户会话
                 session_cleanup(eth_name, eth_info["ip"], settings)
@@ -1179,6 +1215,9 @@ def run_daemon():
 
                     # IP 交接清理: 无线 IP 变更后, 定向下线旧 IP 的残留门户会话
                     if wlan_online:
+                        if manage_route_metric and not wired_is_healthy:
+                            set_interface_metric(eth_name, 80)
+                            set_interface_metric(wlan_name, 40)
                         session_cleanup(wlan_name, wlan_ip, settings)
 
                     # ----------------- 步骤 4: 无线 AP 智能优选 (打破粘连) -----------------

@@ -1,0 +1,816 @@
+# -*- coding: utf-8 -*-
+"""Issue #2: 纯内存双通道状态机与源 IP 隔离测试，不访问真实网络。"""
+import importlib.util
+import os
+from pathlib import Path
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture
+def mod():
+    spec = importlib.util.spec_from_file_location(
+        "nau_keepalive_failover_test", ROOT / "linux" / "nau_keepalive.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def failover_policy(mod, **overrides):
+    values = dict(
+        enabled=True, primary_iface="eth0", backup_iface="wlan0",
+        check_interval=5, fail_threshold=2, link_fail_threshold=2,
+        auth_fail_threshold=2, wired_stable_cycles=2, auto_failback=True,
+        cooldown_seconds=10, max_cooldown_seconds=40,
+        ban_cooldown_seconds=20, max_ban_cooldown_seconds=80,
+        manage_route_metric=False, login_jitter_seconds=0)
+    values.update(overrides)
+    return mod.FailoverSettings(**values)
+
+
+def settings(mod, **overrides):
+    values = dict(
+        portal_ip="10.255.252.12", check_interval=5,
+        detect_url="http://probe.invalid/generate_204", detect_url_v6="",
+        username="test", password="test", iface="",
+        failover=failover_policy(mod))
+    values.update(overrides)
+    return mod.Settings(**values)
+
+
+class Clock:
+    def __init__(self):
+        self.value = 0.0
+
+    def __call__(self):
+        return self.value
+
+    def advance(self, seconds):
+        self.value += seconds
+
+
+class FakeNetwork:
+    """可编程网卡/探针/门户/认证环境，同时记录全部源 IP。"""
+
+    def __init__(self, mod, monkeypatch):
+        self.mod = mod
+        self.ips = {"eth0": "10.0.0.2", "wlan0": "10.0.0.3"}
+        self.probes = {}
+        self.online = {}
+        self.outcomes = {}
+        self.calls = []
+        self.routes = {}
+        self.ipv6 = {}
+        monkeypatch.setattr(mod, "_iface_ipv4", lambda iface: self.ips.get(iface))
+        monkeypatch.setattr(mod, "probe_internet", self.probe)
+        monkeypatch.setattr(mod, "portal_login_ex", self.login)
+        monkeypatch.setattr(mod.nau_core, "is_online", self.check_online)
+        monkeypatch.setattr(mod.nau_core, "route_dev_for", self.route)
+        monkeypatch.setattr(mod.nau_core, "local_ipv6_for", self.local_ipv6)
+        monkeypatch.setattr(mod.nau_core, "local_ip_for",
+                            lambda _ip: pytest.fail("双通道禁止使用默认路由 local_ip_for"))
+
+    def probe(self, url, portal_ip, **kwargs):
+        self.calls.append(("probe", kwargs.get("source_ip"), kwargs))
+        value = self.probes.get(kwargs.get("source_ip"), (False, "probe failed"))
+        return value(kwargs.get("source_ip")) if callable(value) else value
+
+    def check_online(self, ip, **kwargs):
+        self.calls.append(("online", ip, kwargs))
+        return bool(self.online.get(ip)), None, "fake online_list"
+
+    def login(self, cfg, ip):
+        self.calls.append(("login", ip, {}))
+        value = self.outcomes.get(ip, self.mod.LoginOutcome(
+            ok=True, verified=True, message="fake verified"))
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def route(self, target, source_ip=None):
+        self.calls.append(("route", source_ip, {}))
+        return self.routes.get(source_ip, "")
+
+    def local_ipv6(self, ip):
+        return self.ipv6.get(ip, "")
+
+    def make_controller(self, clock, **overrides):
+        return self.mod.FailoverController(settings(self.mod, **overrides), now_fn=clock)
+
+
+def test_primary_healthy_does_not_login_backup(mod, monkeypatch, capsys):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.probes["10.0.0.2"] = (True, "204")
+    controller = net.make_controller(clock)
+    assert controller.run_once() is True
+    assert controller.active_role == "primary"
+    assert controller.channels["backup"].state is mod.ChannelState.STANDBY
+    assert not [call for call in net.calls if call[0] == "login"]
+    assert "外网连通" in capsys.readouterr().out
+
+
+def test_route_metrics_follow_switch_and_failback(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.ips["eth0"] = None
+    net.probes["10.0.0.3"] = (True, "204")
+    cfg = settings(mod, failover=failover_policy(
+        mod, link_fail_threshold=1, wired_stable_cycles=2,
+        manage_route_metric=True))
+    route_calls = []
+    controller = mod.FailoverController(
+        cfg, now_fn=clock,
+        route_fn=lambda *args, **kwargs: route_calls.append((args, kwargs)))
+
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    assert route_calls == [(("wlan0", "eth0"), {
+        "active_metric": 600, "standby_metric": 700})]
+
+    clock.advance(10)
+    net.ips["eth0"] = "10.0.0.2"
+    net.probes["10.0.0.2"] = (True, "204")
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    assert controller.run_once() is True
+    assert controller.active_role == "primary"
+    assert route_calls[-1] == (("eth0", "wlan0"), {
+        "active_metric": 100, "standby_metric": 700})
+
+
+def test_route_metrics_disabled_does_not_call_route_fn(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.probes["10.0.0.2"] = (True, "204")
+    controller = mod.FailoverController(
+        settings(mod), now_fn=clock,
+        route_fn=lambda *args, **kwargs: pytest.fail("路由管理关闭时不得调用"))
+    assert controller.run_once() is True
+
+
+def test_apply_route_metrics_only_updates_specified_interfaces(mod, monkeypatch):
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        if cmd[1:3] == ["route", "show"]:
+            return ("default via 192.168.2.1 dev eth0 metric 100\n"
+                    "default via 10.0.0.1 dev wlan0 metric 600\n"
+                    "default via 10.0.0.2 dev tun0 metric 1\n")
+        return ""
+
+    monkeypatch.setattr(mod, "_run_route_command", run)
+    assert mod.apply_route_metrics(
+        "wlan0", "eth0", active_metric=600, standby_metric=700) is True
+    assert calls[1:] == [
+        ["ip", "route", "replace", "default", "via", "10.0.0.1",
+         "dev", "wlan0", "metric", "600"],
+        ["ip", "route", "replace", "default", "via", "192.168.2.1",
+         "dev", "eth0", "metric", "700"],
+        ["ip", "route", "del", "default", "dev", "eth0", "metric", "100"],
+    ]
+    assert all("tun0" not in cmd for cmd in calls)
+
+
+def test_apply_route_metrics_warns_when_old_route_cleanup_fails(mod, monkeypatch, capsys):
+    def run(cmd):
+        if cmd[1:3] == ["route", "show"]:
+            return "default via 10.200.0.1 dev wlan0 proto dhcp src 10.200.57.125 metric 600\n"
+        if cmd[1:4] == ["route", "del", "default"]:
+            raise RuntimeError("old route still managed by NetworkManager")
+        return ""
+
+    monkeypatch.setattr(mod, "_run_route_command", run)
+    assert mod.apply_route_metrics(
+        "wlan0", "eth0", active_metric=700, standby_metric=700) is False
+    output = capsys.readouterr().out
+    assert "WARN" in output
+    assert "旧默认路由 metric 600" in output
+    assert "NetworkManager" in output
+
+
+def test_login_jitter_rechecks_probe_and_skips_login(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    primary_checks = []
+
+    def primary_probe(_ip):
+        primary_checks.append(_ip)
+        return (False, "before other host login") if len(primary_checks) == 1 else (True, "204")
+
+    net.probes["10.0.0.2"] = primary_probe
+    cfg = settings(mod, failover=failover_policy(mod, login_jitter_seconds=5))
+    sleeps = []
+    controller = mod.FailoverController(
+        cfg, now_fn=clock, route_fn=None,
+        sleep_fn=lambda delay: sleeps.append(delay), random_fn=lambda _a, _b: 5)
+
+    assert controller.run_once() is True
+    assert controller.active_role == "primary"
+    assert sleeps == [5]
+    assert len(primary_checks) == 2
+    assert not [call for call in net.calls if call[0] == "login"]
+    assert controller.login_times == []
+
+
+def test_login_jitter_still_logs_in_when_recheck_fails(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    cfg = settings(mod, failover=failover_policy(mod, login_jitter_seconds=2))
+    controller = mod.FailoverController(
+        cfg, now_fn=clock, route_fn=None,
+        sleep_fn=lambda _delay: None, random_fn=lambda _a, _b: 1)
+    assert controller.run_once() is True
+    assert len([call for call in net.calls if call[0] == "login"]) == 1
+    assert len(controller.login_times) == 1
+
+
+def test_link_down_switches_and_logs_portal_success(mod, monkeypatch, capsys):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    cfg = settings(mod, failover=failover_policy(mod, 
+        enabled=True, primary_iface="eth0", backup_iface="wlan0",
+        link_fail_threshold=1))
+    net.ips["eth0"] = None
+    controller = net.make_controller(clock, failover=cfg.failover)
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    assert controller.channels["primary"].state is mod.ChannelState.COOLDOWN
+    assert ("login", "10.0.0.3", {}) in net.calls
+    assert "门户登录成功" in capsys.readouterr().out
+
+
+def test_upstream_degraded_waits_threshold_without_login(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.online["10.0.0.2"] = True
+    cfg = settings(mod, failover=failover_policy(mod, 
+        enabled=True, primary_iface="eth0", backup_iface="wlan0",
+        fail_threshold=2))
+    controller = net.make_controller(clock, failover=cfg.failover)
+    assert controller.run_once() is False
+    assert controller.active_role == "primary"
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    assert not [call for call in net.calls if call[0] == "login" and call[1] == "10.0.0.2"]
+    assert [call[1] for call in net.calls if call[0] == "probe"] == [
+        "10.0.0.2", "10.0.0.2", "10.0.0.3"]
+
+
+def test_cooldown_prevents_flapping_and_backoff_doubles(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.online["10.0.0.2"] = True
+    net.online["10.0.0.3"] = True
+    net.probes["10.0.0.3"] = (True, "204")
+    cfg = settings(mod, failover=failover_policy(mod, 
+        enabled=True, primary_iface="eth0", backup_iface="wlan0",
+        fail_threshold=1, link_fail_threshold=1,
+        cooldown_seconds=100, max_cooldown_seconds=400))
+    controller = net.make_controller(clock, failover=cfg.failover)
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    assert controller.channels["primary"].state is mod.ChannelState.COOLDOWN
+    assert controller.channels["primary"].cooldown_until - clock() == 100
+    # 主通道仍在冷却期内，备通道失败不得提前探测或切回主通道。
+    net.probes["10.0.0.3"] = (False, "down")
+    net.calls.clear()
+    assert controller.run_once() is False
+    assert controller.active_role == "backup"
+    assert controller.channels["backup"].cooldown_until - clock() == 100
+    assert controller.channels["primary"].cooldown_until == 100
+    assert not [call for call in net.calls if call[1] == "10.0.0.2"]
+    # 仅推进 50s：双通道都未到期，绝不触发探测。
+    clock.advance(50)
+    net.calls.clear()
+    assert controller.run_once() is False
+    assert not net.calls
+    # 推进至 t=100：备通道到期再探测仍失败，冷却指数翻倍为 200s；主通道到期且恢复健康则切回。
+    clock.advance(50)
+    net.probes["10.0.0.2"] = (True, "204")
+    assert controller.run_once() is True
+    assert controller.active_role == "primary"
+    assert controller.channels["primary"].cooldown_streak == 0
+    assert controller.channels["backup"].cooldown_until - clock() == 200
+
+
+def test_auto_failback_debounces_and_rolls_back_failed_trial(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.ips["eth0"] = None
+    cfg = settings(mod, failover=failover_policy(mod, 
+        enabled=True, primary_iface="eth0", backup_iface="wlan0",
+        link_fail_threshold=1, auth_fail_threshold=1,
+        wired_stable_cycles=2, auto_failback=True))
+    controller = net.make_controller(clock, failover=cfg.failover)
+    assert controller.run_once() is True
+    clock.advance(10)
+    net.ips["eth0"] = "10.0.0.2"
+    net.probes["10.0.0.2"] = (True, "204")
+    net.probes["10.0.0.3"] = (True, "204")
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    assert controller.channels["primary"].state is mod.ChannelState.STANDBY
+    # 主通道探测失败会清空防抖计数，恢复健康后重新累计。
+    net.probes["10.0.0.2"] = (False, "down")
+    assert controller.run_once() is True
+    assert controller.channels["primary"].stable_cycles == 0
+    net.probes["10.0.0.2"] = (True, "204")
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    # 防抖复核健康后，同轮试切换探测失败 => 封禁并回滚。
+    primary_probe_calls = []
+
+    def trial_probe(_ip):
+        primary_probe_calls.append(_ip)
+        return (True, "204") if len(primary_probe_calls) == 1 else (False, "down")
+
+    net.probes["10.0.0.2"] = trial_probe
+    net.outcomes["10.0.0.2"] = mod.LoginOutcome(
+        ok=True, verified=False, message="ticket", verify_reason="offline")
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    assert controller.channels["primary"].state is mod.ChannelState.BANNED
+    assert controller.channels["backup"].state is mod.ChannelState.ACTIVE
+    assert controller.channels["primary"].ban_until - clock() == 20
+
+
+def test_auto_failback_success_after_stable_cycles(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.ips["eth0"] = None
+    cfg = settings(mod, failover=failover_policy(mod, 
+        enabled=True, primary_iface="eth0", backup_iface="wlan0",
+        link_fail_threshold=1, wired_stable_cycles=2, auto_failback=True))
+    controller = net.make_controller(clock, failover=cfg.failover)
+    controller.run_once()
+    clock.advance(10)
+    net.ips["eth0"] = "10.0.0.2"
+    net.probes["10.0.0.2"] = (True, "204")
+    net.probes["10.0.0.3"] = (True, "204")
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    assert controller.run_once() is True
+    assert controller.active_role == "primary"
+    assert controller.channels["backup"].state is mod.ChannelState.STANDBY
+
+
+def test_auto_failback_disabled_keeps_healthy_backup(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.ips["eth0"] = None
+    cfg = settings(mod, failover=failover_policy(mod, 
+        enabled=True, primary_iface="eth0", backup_iface="wlan0",
+        link_fail_threshold=1, auto_failback=False))
+    controller = net.make_controller(clock, failover=cfg.failover)
+    controller.run_once()
+    clock.advance(10)
+    net.ips["eth0"] = "10.0.0.2"
+    net.probes["10.0.0.2"] = (True, "204")
+    net.probes["10.0.0.3"] = (True, "204")
+    for _ in range(5):
+        assert controller.run_once() is True
+        assert controller.active_role == "backup"
+        assert controller.channels["primary"].state is mod.ChannelState.STANDBY
+
+
+def test_verified_false_ban_threshold_and_exponential_ban(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.outcomes["10.0.0.2"] = mod.LoginOutcome(
+        ok=True, verified=False, message="ticket", verify_reason="offline")
+    net.probes["10.0.0.3"] = (True, "204")
+    cfg = settings(mod, failover=failover_policy(mod, 
+        enabled=True, primary_iface="eth0", backup_iface="wlan0",
+        fail_threshold=1, auth_fail_threshold=2,
+        ban_cooldown_seconds=20, max_ban_cooldown_seconds=80))
+    controller = net.make_controller(clock, failover=cfg.failover)
+    assert controller.run_once() is False
+    assert controller.active_role == "primary"
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    banned = controller.channels["primary"]
+    assert banned.state is mod.ChannelState.BANNED
+    assert banned.ban_until - clock() == 20
+    # 主通道封禁未到期时，即使备通道达到故障阈值也不得探测或切回主通道。
+    net.probes["10.0.0.3"] = (False, "down")
+    net.online["10.0.0.3"] = True
+    net.calls.clear()
+    assert controller.run_once() is False
+    assert controller.active_role == "backup"
+    assert not [call for call in net.calls if call[1] == "10.0.0.2"]
+    assert banned.ban_until - clock() == 20
+    # 到期后主通道被探测并连续再次触发封禁，退避由 20s 指数增长为 40s、80s。
+    clock.advance(20)
+    assert controller.run_once() is False
+    assert banned.state is mod.ChannelState.BANNED
+    assert banned.ban_until - clock() == 40
+    # 备通道此前已进入 100s 冷却；推进 40s 后仅主通道到期，自然再次封禁并翻倍为 80s。
+    clock.advance(40)
+    assert controller.run_once() is False
+    assert banned.state is mod.ChannelState.BANNED
+    assert banned.ban_until - clock() == 80
+
+
+def test_expired_active_channel_can_login_to_recover(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.outcomes["10.0.0.2"] = mod.LoginOutcome(
+        ok=False, verified=False, message="temp error")
+    net.outcomes["10.0.0.3"] = mod.LoginOutcome(
+        ok=False, verified=False, message="temp error")
+    cfg = settings(mod, failover=failover_policy(mod,
+        enabled=True, primary_iface="eth0", backup_iface="wlan0",
+        auth_fail_threshold=1, cooldown_seconds=100, max_cooldown_seconds=400))
+    controller = net.make_controller(clock, failover=cfg.failover)
+    assert controller.run_once() is False
+    assert controller.channels["primary"].state is mod.ChannelState.COOLDOWN
+    assert controller.channels["backup"].state is mod.ChannelState.COOLDOWN
+    # 冷却到期后 active 通道恢复为 PROBING，应允许执行登录恢复而非直接再次冷却。
+    clock.advance(100)
+    net.outcomes["10.0.0.2"] = mod.LoginOutcome(
+        ok=True, verified=True, message="ok")
+    net.calls.clear()
+    assert controller.run_once() is True
+    assert controller.active_role == "primary"
+    assert controller.channels["primary"].state is mod.ChannelState.ACTIVE
+    assert controller.channels["primary"].cooldown_streak == 0
+    assert [call for call in net.calls if call[0] == "login" and call[1] == "10.0.0.2"]
+
+
+def test_auth_failure_cooldown_and_route_mismatch_warning(mod, monkeypatch, capsys):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.outcomes["10.0.0.2"] = mod.LoginOutcome(
+        ok=False, verified=False, message="captcha failed")
+    net.routes["10.0.0.2"] = "tun0"
+    net.probes["10.0.0.3"] = (True, "204")
+    cfg = settings(mod, failover=failover_policy(mod, 
+        enabled=True, primary_iface="eth0", backup_iface="wlan0",
+        auth_fail_threshold=1))
+    controller = net.make_controller(clock, failover=cfg.failover)
+    assert controller.run_once() is True
+    assert controller.channels["primary"].state is mod.ChannelState.COOLDOWN
+    output = capsys.readouterr().out
+    assert "可能串通道" in output
+    assert "外网连通" in output
+    assert all(call[2].get("source_ip") == call[1]
+               for call in net.calls if call[0] in ("online", "probe"))
+
+
+def test_global_login_window_breaker(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    cfg = settings(mod, failover=failover_policy(mod, 
+        enabled=True, primary_iface="eth0", backup_iface="wlan0",
+        auth_fail_threshold=10))
+    controller = net.make_controller(clock, failover=cfg.failover)
+    net.outcomes["10.0.0.2"] = mod.LoginOutcome(ok=False, message="captcha")
+    limit = mod.FailoverController.MAX_LOGINS_PER_WINDOW
+    for _ in range(limit):
+        controller.run_once()
+    before = len([call for call in net.calls if call[0] == "login"])
+    assert controller.run_once() is False
+    after = len([call for call in net.calls if call[0] == "login"])
+    assert before == after == limit
+    clock.advance(mod.FailoverController.LOGIN_WINDOW_SECONDS + 1)
+    controller.run_once()
+    assert len([call for call in net.calls if call[0] == "login"]) == limit + 1
+
+
+def _clear_failover_env(mod, monkeypatch):
+    monkeypatch.setattr(mod, "load_env", lambda: None)
+    for key in list(os.environ):
+        if key.startswith("NAU_FAILOVER_") or key in ("NAU_IFACE", "NAU_USE_PROXY"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("NAU_USERNAME", "test")
+    monkeypatch.setenv("NAU_PASSWORD", "test")
+
+
+def test_config_parsing_and_environment_override(mod, monkeypatch, tmp_path, capsys):
+    _clear_failover_env(mod, monkeypatch)
+    path = tmp_path / "config.ini"
+    path.write_text("""[portal]
+iface = eth0
+check_interval = 7
+[cas]
+use_proxy = false
+[failover]
+enabled = true
+backup_iface = wlan0
+fail_threshold = 3
+auto_failback = false
+disconnect_wlan_when_wired_healthy = true
+allow_override_other_ssid = true
+""", encoding="utf-8")
+    monkeypatch.setenv("NAU_FAILOVER_FAIL_THRESHOLD", "4")
+    monkeypatch.setenv("NAU_FAILOVER_COOLDOWN_SECONDS", "45")
+    loaded = mod.load_settings(path).failover
+    assert loaded.enabled is True
+    assert loaded.primary_iface == "eth0"
+    assert loaded.backup_iface == "wlan0"
+    assert loaded.check_interval == 7
+    assert loaded.fail_threshold == 4
+    assert loaded.cooldown_seconds == 45
+    assert loaded.auto_failback is False
+    assert capsys.readouterr().out.count("Windows 特有配置") == 2
+
+
+def test_route_metric_and_jitter_config_defaults_and_overrides(mod, monkeypatch, tmp_path):
+    _clear_failover_env(mod, monkeypatch)
+    path = tmp_path / "config.ini"
+    path.write_text("""[portal]
+iface = eth0
+[failover]
+enabled = true
+backup_iface = wlan0
+primary_route_metric = 50
+backup_route_metric = 500
+degraded_route_metric = 800
+login_jitter_seconds = 5
+""", encoding="utf-8")
+    loaded = mod.load_settings(path).failover
+    assert loaded.manage_route_metric is True
+    assert loaded.primary_route_metric == 50
+    assert loaded.backup_route_metric == 500
+    assert loaded.degraded_route_metric == 800
+    assert loaded.login_jitter_seconds == 5
+
+    monkeypatch.setenv("NAU_FAILOVER_MANAGE_ROUTE_METRIC", "false")
+    monkeypatch.setenv("NAU_FAILOVER_LOGIN_JITTER_SECONDS", "2.5")
+    loaded = mod.load_settings(path).failover
+    assert loaded.manage_route_metric is False
+    assert loaded.login_jitter_seconds == 2.5
+
+
+def test_invalid_login_jitter_safely_disables_failover(mod, monkeypatch, tmp_path):
+    _clear_failover_env(mod, monkeypatch)
+    path = tmp_path / "config.ini"
+    path.write_text("""[portal]
+iface = eth0
+[failover]
+enabled = true
+backup_iface = wlan0
+login_jitter_seconds = nope
+""", encoding="utf-8")
+    assert mod.load_settings(path).failover.enabled is False
+
+
+def test_disabled_failover_keeps_single_channel_login_jitter(mod, monkeypatch, tmp_path):
+    _clear_failover_env(mod, monkeypatch)
+    path = tmp_path / "config.ini"
+    path.write_text("""[portal]
+iface = wlan0
+[failover]
+enabled = false
+login_jitter_seconds = 5
+""", encoding="utf-8")
+    assert mod.load_settings(path).failover.login_jitter_seconds == 5
+
+
+def test_single_channel_jitter_skips_login_after_other_host_connects(mod, monkeypatch):
+    _clear_failover_env(mod, monkeypatch)
+    cfg = settings(mod, failover=failover_policy(
+        mod, enabled=False, login_jitter_seconds=5))
+    monkeypatch.setattr(mod, "detect_local_ip", lambda *_a, **_kw: "10.0.0.2")
+    probes = []
+
+    def probe(_settings, _ip):
+        probes.append(_ip)
+        return (False, "down") if len(probes) == 1 else (True, "204")
+
+    sleeps = []
+    monkeypatch.setattr(mod, "probe_internet_reason", probe)
+    monkeypatch.setattr(mod.nau_core, "is_online", lambda *_a, **_kw: (False, None, "offline"))
+    monkeypatch.setattr(mod, "portal_login_ex",
+                        lambda *_a: pytest.fail("错峰复核已在线时不得登录"))
+    monkeypatch.setattr(mod.time, "sleep", lambda delay: sleeps.append(delay))
+    monkeypatch.setattr(mod.random, "uniform", lambda _a, _b: 5)
+    assert mod.run_cycle(cfg) is mod.CycleResult.ONLINE
+    assert probes == ["10.0.0.2", "10.0.0.2"]
+    assert sleeps == [5]
+
+
+@pytest.mark.parametrize("body", [
+    "[portal]\niface = eth0\n",
+    "[portal]\niface = eth0\n[failover]\nenabled = false\nbackup_iface = wlan0\n",
+    "[portal]\n[failover]\nenabled = true\nbackup_iface = wlan0\n",
+    "[portal]\niface = eth0\n[failover]\nenabled = true\nbackup_iface = eth0\n",
+    "[portal]\niface = eth0\n[failover]\nenabled = true\nbackup_iface = wlan0\n[cas]\nuse_proxy = true\n",
+    "[portal]\niface = eth0\ncheck_interval = 1\n[failover]\nenabled = true\nbackup_iface = wlan0\nfail_threshold = nope\n",
+])
+def test_invalid_or_missing_failover_safely_disables(mod, monkeypatch, tmp_path, body):
+    _clear_failover_env(mod, monkeypatch)
+    path = tmp_path / "config.ini"
+    path.write_text(body, encoding="utf-8")
+    loaded = mod.load_settings(path)
+    assert loaded.failover.enabled is False
+    assert loaded.failover.check_interval >= 5
+
+
+def test_load_failover_clamps_max_below_base(mod, monkeypatch, tmp_path):
+    _clear_failover_env(mod, monkeypatch)
+    path = tmp_path / "config.ini"
+    path.write_text("""[portal]
+iface = eth0
+[failover]
+enabled = true
+backup_iface = wlan0
+cooldown_seconds = 180
+max_cooldown_seconds = 60
+ban_cooldown_seconds = 300
+max_ban_cooldown_seconds = 120
+""", encoding="utf-8")
+    loaded = mod.load_settings(path).failover
+    assert loaded.enabled is True
+    assert loaded.max_cooldown_seconds == 180
+    assert loaded.max_ban_cooldown_seconds == 300
+
+
+def test_single_channel_settings_and_run_cycle_compatible(mod, monkeypatch):
+    _clear_failover_env(mod, monkeypatch)
+    login_calls = []
+
+    class FakeAuthResult:
+        ok = True
+        detail = {"verified": True, "verify_reason": "online", "skipped": False}
+        message = "ok"
+
+    monkeypatch.setattr(mod, "detect_local_ip",
+                        lambda portal_ip, iface="": "10.0.0.2" if iface == "wlan0" else None)
+    monkeypatch.setattr(mod.nau_auth, "login",
+                        lambda cfg, source_ip=None: login_calls.append((cfg.portal_ip, source_ip)) or FakeAuthResult())
+    cfg = mod.Settings(portal_ip="10.0.0.1", check_interval=5,
+                       detect_url="http://probe.invalid", detect_url_v6="",
+                       username="test", password="test", iface="wlan0")
+    monkeypatch.setattr(mod, "probe_internet_reason", lambda _s, ip: (True, "204"))
+    assert mod.run_cycle(cfg) is mod.CycleResult.ONLINE
+    outcome = mod.portal_login_ex(cfg, "10.0.0.2")
+    assert outcome.ok is True
+    assert outcome.verified is True
+    assert mod.portal_login(cfg, "10.0.0.2") == (True, outcome.message, True)
+    assert login_calls == [("10.0.0.1", "10.0.0.2"), ("10.0.0.1", "10.0.0.2")]
+
+
+@pytest.mark.parametrize("healthy,expected", [(True, 0), (False, 1)])
+def test_once_exit_codes(mod, monkeypatch, healthy, expected):
+    cfg = settings(mod)
+    monkeypatch.setattr(mod, "load_settings", lambda _path: cfg)
+    monkeypatch.setattr(mod, "run_failover_once", lambda _cfg: healthy)
+    assert mod.main(["--once"]) == expected
+    cfg = settings(mod, failover=failover_policy(mod, enabled=False))
+    monkeypatch.setattr(mod, "load_settings", lambda _path: cfg)
+    monkeypatch.setattr(mod, "run_cycle", lambda _cfg: mod.CycleResult.ONLINE if healthy
+                        else mod.CycleResult.LOGIN_FAIL)
+    assert mod.main(["--once"]) == expected
+
+
+@pytest.mark.no_nic_stub
+def test_local_ipv6_for_dual_nic_uses_supplied_ipv4(monkeypatch):
+    import nau_core
+    monkeypatch.setattr(nau_core.sys, "platform", "linux")
+    monkeypatch.setattr(nau_core, "_linux_read_if_inet6", lambda: [
+        ("eth0", "2001:db8::2", 0), ("wlan0", "2001:db8::3", 0),
+        ("eth0", "fe80::2", 0)])
+    monkeypatch.setattr(nau_core, "_linux_ifname_for_ipv4",
+                        lambda ip: {"10.0.0.2": "eth0", "10.0.0.3": "wlan0"}.get(ip, ""))
+    def route_source(_ip):
+        if _ip != "10.255.252.12":
+            pytest.fail("本机 IPv4 不应读取默认路由")
+        return "10.0.0.2"
+
+    monkeypatch.setattr(nau_core, "local_ip_for", route_source)
+    assert nau_core.local_ipv6_for("10.0.0.2") == "2001:db8::2"
+    assert nau_core.local_ipv6_for("10.0.0.3") == "2001:db8::3"
+    assert nau_core.local_ipv6_for("10.255.252.12") == "2001:db8::2"
+
+
+def test_route_dev_for_read_only_linux(monkeypatch):
+    import nau_core
+    calls = []
+    monkeypatch.setattr(nau_core.sys, "platform", "linux")
+    monkeypatch.setattr(nau_core, "_run_command",
+                        lambda cmd: calls.append(cmd) or "10.0.0.2 from 10.0.0.1 dev eth0")
+    assert nau_core.route_dev_for("10.255.252.12", "10.0.0.1") == "eth0"
+    assert calls == [["ip", "-4", "route", "get", "10.255.252.12", "from", "10.0.0.1"]]
+    monkeypatch.setattr(nau_core.sys, "platform", "win32")
+    assert nau_core.route_dev_for("10.255.252.12") == ""
+
+
+def test_strict_source_skips_ipv6_without_same_iface_address(mod, monkeypatch):
+    calls = []
+    monkeypatch.setattr(mod.nau_core, "http_get",
+                        lambda *a, **kw: (_ for _ in ()).throw(mod.nau_core.TransportError("down")))
+    monkeypatch.setattr(mod.nau_core, "local_ipv6_for", lambda ip: "")
+    monkeypatch.setattr(mod, "_ipv6_opener",
+                        lambda source_ipv6="": calls.append(source_ipv6))
+    ok, reason = mod.probe_internet("http://v4.invalid", "10.0.0.1",
+                                    detect_url_v6="http://v6.invalid",
+                                    source_ip="10.0.0.2", strict_source=True)
+    assert ok is False
+    assert "跳过 IPv6 补测" in reason
+    assert calls == []
+
+
+def test_strict_source_binds_same_iface_ipv6(mod, monkeypatch):
+    seen = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def getcode(self):
+            return 204
+
+        def read(self):
+            return b""
+
+        def geturl(self):
+            return "http://v6.invalid/"
+
+    class Opener:
+        def open(self, req, timeout):
+            return Response()
+
+    monkeypatch.setattr(mod.nau_core, "http_get",
+                        lambda *a, **kw: (_ for _ in ()).throw(mod.nau_core.TransportError("down")))
+    monkeypatch.setattr(mod, "_ipv6_opener",
+                        lambda source_ipv6="": seen.append(source_ipv6) or Opener())
+    ok, _reason = mod.probe_internet(
+        "http://v4.invalid", "10.0.0.1", detect_url_v6="http://v6.invalid",
+        source_ip="10.0.0.2", source_ipv6="2001:db8::2", strict_source=True)
+    assert ok is True
+    assert seen == ["2001:db8::2"]
+
+
+@pytest.mark.parametrize("virtual_ip", ["198.18.0.1", "100.64.0.7", "127.0.0.1", "169.254.1.1"])
+def test_refresh_ips_rejects_virtual_addresses(mod, monkeypatch, virtual_ip):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.ips["eth0"] = virtual_ip
+    net.probes["10.0.0.3"] = (True, "204")
+    cfg = settings(mod, failover=failover_policy(mod,
+        enabled=True, primary_iface="eth0", backup_iface="wlan0",
+        link_fail_threshold=1))
+    controller = net.make_controller(clock, failover=cfg.failover)
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    assert not [call for call in net.calls if call[1] == virtual_ip]
+
+
+def test_ipv6_opener_binds_source_and_closes_on_error(mod, monkeypatch):
+    import socket as real_socket
+    events = []
+
+    class FakeSocket:
+        def __init__(self, family, socktype, proto):
+            events.append(("socket", family, socktype, proto))
+            self.closed = False
+
+        def settimeout(self, timeout):
+            events.append(("timeout", timeout))
+
+        def bind(self, addr):
+            events.append(("bind", addr))
+
+        def connect(self, sockaddr):
+            events.append(("connect", sockaddr))
+            raise OSError("refused")
+
+        def close(self):
+            self.closed = True
+            events.append(("close",))
+
+    monkeypatch.setattr(mod.socket, "getaddrinfo",
+                        lambda host, port, family, socktype: (
+                            events.append(("getaddrinfo", host, port, family, socktype))
+                            or [(real_socket.AF_INET6, real_socket.SOCK_STREAM, 0, "", ("::1", 80, 0, 0))]
+                        ))
+    monkeypatch.setattr(mod.socket, "socket", FakeSocket)
+    opener = mod._ipv6_opener(source_ipv6="2001:db8::2")
+    with pytest.raises(OSError):
+        opener.open("http://v6.invalid/", timeout=3)
+    assert ("getaddrinfo", "v6.invalid", 80, real_socket.AF_INET6, real_socket.SOCK_STREAM) in events
+    assert ("bind", ("2001:db8::2", 0)) in events
+    assert ("close",) in events
+
+
+@pytest.mark.no_nic_stub
+def test_local_ipv6_for_skips_non_global_scope(monkeypatch):
+    import nau_core
+    monkeypatch.setattr(nau_core.sys, "platform", "linux")
+    monkeypatch.setattr(nau_core, "_linux_read_if_inet6", lambda: [
+        ("eth0", "fe80::2", 0),
+        ("eth0", "2001:db8::bad", 0x20),
+        ("eth0", "::1", 0x10),
+    ])
+    monkeypatch.setattr(nau_core, "_linux_ifname_for_ipv4",
+                        lambda ip: "eth0" if ip == "10.0.0.2" else "")
+    monkeypatch.setattr(nau_core, "local_ip_for",
+                        lambda _ip: pytest.fail("已知本机 IPv4 不应回退默认路由"))
+    assert nau_core.local_ipv6_for("10.0.0.2") == ""

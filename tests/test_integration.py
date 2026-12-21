@@ -199,3 +199,26 @@ def test_resolve_mac_by_ip(monkeypatch):
     if hasattr(session_manager, '_resolve_mac'):
         mac_eth = session_manager._resolve_mac({}, '10.100.104.54')
         assert mac_eth == 'e89c257b390e'
+
+
+def test_linux_keepalive_skips_virtual_tun_ip(monkeypatch):
+    """当 TUN/Fake-IP (如 198.18.0.1) 劫持路由时，Linux 保活应回落到物理网卡 IP。"""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'nau_keepalive_test_mod',
+        os.path.join(os.path.dirname(os.path.dirname(__file__)), 'linux', 'nau_keepalive.py'),
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod._is_virtual_ip('198.18.0.1') is True
+    assert mod._is_virtual_ip('100.64.0.7') is True
+    assert mod._is_virtual_ip('10.200.57.125') is False
+
+    monkeypatch.setattr(mod.nau_core, 'local_ip_for', lambda _ip: '198.18.0.1')
+    monkeypatch.setattr(mod, '_find_physical_ipv4', lambda: '10.200.57.125')
+    assert mod.detect_local_ip('10.255.252.12') == '10.200.57.125'
+
+    monkeypatch.setattr(mod, '_iface_ipv4', lambda name: '10.200.57.125' if name == 'wlan0' else None)
+    assert mod.detect_local_ip('10.255.252.12', iface='wlan0') == '10.200.57.125'
+    assert mod.detect_local_ip('10.255.252.12', iface='eth99') is None

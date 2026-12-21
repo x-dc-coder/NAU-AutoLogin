@@ -27,6 +27,7 @@
 """
 
 import base64
+import ipaddress
 import os
 import random
 import re
@@ -295,6 +296,55 @@ def build_session(cfg=None, source_ip=None, session_factory=None, verbose=False)
 
 
 # ---------------------------------------------------------------------------
+# NAT 出口识别
+# ---------------------------------------------------------------------------
+
+def _is_nat_private_ip(ip):
+    """委托 nau_core 识别 RFC1918 NAT 地址，校园网直连 10.x 不算。"""
+    try:
+        from nau_core import _is_nat_private_ip as check
+        return bool(check(ip))
+    except Exception:
+        return False
+
+
+def detect_portal_wan_ip(portal_ip, session=None, source_ip=None, timeout=5):
+    """从门户首页回显中取真实 WAN IPv4；失败返回空串，不影响原登录链路。"""
+    owned_session = session is None
+    try:
+        if owned_session:
+            session = build_session(source_ip=source_ip)
+        response = session.get("http://%s/" % str(portal_ip).strip().strip("/"),
+                               timeout=timeout)
+        html = getattr(response, "text", "") or ""
+        pattern = (r"\b(?:v4ip|ss5|wlanuserip)\b\s*=\s*['\"]"
+                   r"([0-9]+(?:\.[0-9]+){3})['\"]")
+        for match in re.finditer(pattern, html, re.IGNORECASE):
+            value = match.group(1)
+            try:
+                addr = ipaddress.ip_address(value)
+            except ValueError:
+                continue
+            if addr.version != 4 or addr.is_loopback or addr.is_unspecified or \
+                    addr.is_multicast or addr.is_link_local:
+                continue
+            if any(addr in network for network in (
+                    ipaddress.ip_network("192.168.0.0/16"),
+                    ipaddress.ip_network("172.16.0.0/12"))):
+                continue
+            return value
+    except Exception:
+        return ""
+    finally:
+        if owned_session and session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # 通用小工具
 # ---------------------------------------------------------------------------
 
@@ -465,9 +515,10 @@ def _local_ipv6_for(ipv4):
         return ""
 
 
-def _is_online(source_ip, portal_ip):
-    """委托 nau_core.is_online 做真实判活。
+def _is_online(ip, portal_ip, source_ip=None):
+    """委托 nau_core.is_online 做真实判活；目标 IP 与绑定源 IP 可以不同。
 
+    NAT 场景下 ip 是门户返回的 WAN 地址，source_ip 才是可 bind 的本机私网地址。
     返回 (verified, reason)。verified 为三态：True / False / None(查询失败)。
     """
     try:
@@ -476,7 +527,7 @@ def _is_online(source_ip, portal_ip):
         return None, "nau_core 不可用，跳过判活: %s" % exc
 
     try:
-        online, row, reason = is_online(source_ip, source_ip=source_ip)
+        online, row, reason = is_online(ip, source_ip=source_ip or ip)
         return bool(online), str(reason or "")
     except Exception as exc:
         # 判活失败不等于未在线，单独标注，绝不冒充"未在线"
@@ -514,6 +565,11 @@ def _has_ticket(session):
 def _current_url(obj):
     """取响应对象的 url 属性；假 session 无该属性时返回空串。"""
     return str(getattr(obj, "url", "") or "")
+
+
+def _landed_eportal(url):
+    """CAS POST 的最终 URL 是否已进入 ePortal OAuth 流程。"""
+    return any(mark in (url or "") for mark in ("oauth/login", "code=", "2.htm", "3.htm"))
 
 
 def _looks_ticketed(url):
@@ -624,28 +680,45 @@ def _login_impl(cfg, source_ip=None, verbose=False, session_factory=None):
     if not local_ip:
         return AuthResult(False, "无法确定本机出口 IP（portal_ip=%s）" % cfg.portal_ip,
                           detail)
-    # 需求 7 + 需求 4 交叉点：state 里的 IPv6 必须与 local_ip 同网卡。
-    # 旧写法 _local_ipv6_for(cfg.portal_ip) 走的是路由选路的网卡，
-    # 在 WLAN 掉线、有线仍在线的场景下会写成【有线网卡的 IPv6】，
-    # 而 eportal 会拿它去 Radius 取授权码 -> 认证失败或串号。
-    local_ipv6 = _local_ipv6_for(local_ip)
-    detail["local_ip"] = local_ip
-    detail["local_ipv6"] = local_ipv6
+    detail["source_ip"] = local_ip
     detail["bind_source_ip"] = bool(source_ip)
     detail["use_proxy"] = bool(cfg.use_proxy)
-
-    state = build_state(cfg, local_ip, local_ipv6)
-    login_url = build_cas_login_url(cfg, state)
-    captcha_url = cfg.cas_base + CAS_CAPTCHA_PATH
-    if verbose:
-        print("[*] 源 IP:", local_ip, "| IPv6:", local_ipv6 or "(无)",
-              "| 代理:", "启用" if cfg.use_proxy else "关闭")
 
     try:
         session = build_session(cfg, source_ip=source_ip,
                                 session_factory=session_factory, verbose=verbose)
     except Exception as exc:
         return AuthResult(False, "创建 HTTP 会话失败: %s" % exc, detail)
+
+    # 家用路由器 NAT 下，门户只认真实 WAN IP；必须用绑定本机私网地址的
+    # session 读取回显，不能拿 WAN 地址当本机源地址去 bind。
+    state_ip = local_ip
+    if _is_nat_private_ip(local_ip):
+        wan_ip = detect_portal_wan_ip(cfg.portal_ip, session=session)
+        if wan_ip:
+            state_ip = wan_ip
+    # WAN 地址不属于本机网卡，无法据此取得同网卡 IPv6，NAT state 的 IPv6 留空。
+    # 直连场景仍按本机源 IPv4 反查，避免跨网卡串号。
+    local_ipv6 = _local_ipv6_for(local_ip) if state_ip == local_ip else ""
+    state_ipv6 = local_ipv6 if state_ip == local_ip else ""
+    detail["local_ip"] = local_ip
+    detail["local_ipv6"] = local_ipv6
+    detail["state_ip"] = state_ip
+    detail["state_ipv6"] = state_ipv6
+
+    state = build_state(cfg, state_ip, state_ipv6)
+    login_url = build_cas_login_url(cfg, state)
+    captcha_url = cfg.cas_base + CAS_CAPTCHA_PATH
+
+    def verify_online():
+        if state_ip == local_ip:
+            return _is_online(state_ip, cfg.portal_ip)
+        return _is_online(state_ip, cfg.portal_ip, source_ip=local_ip)
+
+    if verbose:
+        print("[*] 源 IP:", local_ip, "| state IP:", state_ip,
+              "| IPv6:", state_ipv6 or "(无)",
+              "| 代理:", "启用" if cfg.use_proxy else "关闭")
 
     # ---- 首轮探测：只用于判断"是否已持票"，不能当作循环里那次表单 ----
     first_page = _fetch_login_form(session, login_url)
@@ -657,7 +730,7 @@ def _login_impl(cfg, source_ip=None, verbose=False, session_factory=None):
         detail["cookie"] = note
         detail["cookie_written"] = written
         # 需求 8：即使"已持票"也以门户判活确认
-        verified, reason = _is_online(local_ip, cfg.portal_ip)
+        verified, reason = verify_online()
         detail["verified"] = verified
         detail["verify_reason"] = reason
         return AuthResult(True, "已有 CAS 票据，直接授权成功", detail)
@@ -685,7 +758,7 @@ def _login_impl(cfg, source_ip=None, verbose=False, session_factory=None):
             written, note = _write_cookie_file(session, cfg.cookie_file)
             detail["cookie"] = note
             detail["cookie_written"] = written
-            verified, reason = _is_online(local_ip, cfg.portal_ip)
+            verified, reason = verify_online()
             detail["verified"] = verified
             detail["verify_reason"] = reason
             attempt_info["ok"] = True
@@ -785,13 +858,23 @@ def _login_impl(cfg, source_ip=None, verbose=False, session_factory=None):
             detail["cookie"] = note
             detail["cookie_written"] = written
 
-            # 是否落到 eportal 只作记录，不参与判活（需求 8）
-            detail["landed_eportal"] = any(
-                mark in final_url for mark in ("oauth/login", "code=", "2.htm", "3.htm"))
+            # CAS POST 偶尔只设票而未走完 OAuth 四跳；用同一带票 session 补跳。
+            detail["landed_eportal"] = _landed_eportal(final_url)
+            if not detail["landed_eportal"]:
+                detail["oauth_retry"] = True
+                try:
+                    oauth_resp = session.get(login_url, allow_redirects=True, timeout=15)
+                    final_url = _current_url(oauth_resp)
+                    detail["final_url"] = final_url
+                    detail["landed_eportal"] = _landed_eportal(final_url)
+                except Exception as exc:
+                    detail["oauth_retry_error"] = str(exc)
 
             # 需求 8：最终判活以 nau_core.is_online 为准
-            verified, reason = _is_online(local_ip, cfg.portal_ip)
+            verified, reason = verify_online()
             detail["verified"] = verified
+            if verified is not True:
+                reason = "%s (final_url=%s)" % (reason, (final_url or "(空)")[:200])
             detail["verify_reason"] = reason
             if verbose:
                 print("[*] 判活:", {True: "在线", False: "离线", None: "查询失败"}[verified],
@@ -871,6 +954,7 @@ __all__ = [
     "build_state",
     "build_cas_login_url",
     "build_session",
+    "detect_portal_wan_ip",
     "parse_hidden",
     "extract_error",
     "looks_ticketed",

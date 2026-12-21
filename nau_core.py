@@ -27,6 +27,7 @@ Location: nau_core.py
 import base64
 import ctypes
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -55,10 +56,12 @@ __all__ = [
     "parse_jsonp",
     "local_ip_for",
     "local_ipv6_for",
+    "route_dev_for",
     "mac_for_ip",
     "list_sessions",
     "local_session",
     "is_online",
+    "_is_nat_private_ip",
     "logout",
     "cleanup_stale",
     "default_state_path",
@@ -383,6 +386,24 @@ def local_ip_for(portal_ip):
                 pass
 
 
+def route_dev_for(target_ip, source_ip=None):
+    """Linux 只读查询到目标地址的路由网卡；其他平台或查询失败返回空串。
+
+    ip route get 只读取内核路由表，不发送探测包，也不修改路由或防火墙。
+    """
+    if not sys.platform.startswith("linux"):
+        return ""
+    target = _strip_host(target_ip)
+    if not target:
+        return ""
+    cmd = ["ip", "-4", "route", "get", target]
+    if source_ip:
+        cmd.extend(["from", str(source_ip).strip()])
+    output = _run_command(cmd)
+    match = re.search(r"(?:^|\s)dev\s+(\S+)", output)
+    return match.group(1) if match else ""
+
+
 def _linux_read_if_inet6():
     """/proc/net/if_inet6 -> [(网卡名, 地址, scope)]；读不到返回空列表。"""
     entries = []
@@ -533,11 +554,15 @@ def local_ipv6_for(portal_ip):
                        if item[2] == 0 and not item[1].lower().startswith("fe80")]
             if not entries:
                 return ""
-            # 只认与目标 IPv4 同网卡的 IPv6；不做跨网卡兜底（见 _windows_ipv6_for 注释）
-            ipv4 = local_ip_for(portal_ip)
-            if not ipv4:
-                return ""
-            ifname = _linux_ifname_for_ipv4(ipv4)
+            # 调用方传入本机源 IPv4 时直接反查其网卡；仅在门户地址等非本机目标上
+            # 才按默认路由选源，避免双网卡默认路由选错网卡。
+            target = (portal_ip or "").strip()
+            ifname = _linux_ifname_for_ipv4(target)
+            if not ifname:
+                ipv4 = local_ip_for(portal_ip)
+                if not ipv4:
+                    return ""
+                ifname = _linux_ifname_for_ipv4(ipv4)
             if not ifname:
                 return ""
             if any(mark in ifname.lower() for mark in _VIRTUAL_V6_ALIAS_MARKS):
@@ -857,6 +882,20 @@ def local_session(*, api_base=DEFAULT_PORTAL_API, source_ip=None,
     return None
 
 
+def _is_nat_private_ip(ip_str):
+    """识别家用路由器 NAT 后的 IPv4 私网地址，排除校园网直连 10.0.0.0/8。"""
+    try:
+        addr = ipaddress.ip_address(str(ip_str or "").strip())
+    except ValueError:
+        return False
+    if addr.version != 4 or addr in ipaddress.ip_network("10.0.0.0/8"):
+        return False
+    return any(addr in network for network in (
+        ipaddress.ip_network("192.168.0.0/16"),
+        ipaddress.ip_network("172.16.0.0/12"),
+    ))
+
+
 def is_online(ip, *, api_base=DEFAULT_PORTAL_API, source_ip=None, timeout=DEFAULT_TIMEOUT,
               transport=None, ac_ip=DEFAULT_AC_IP, mac=None):
     """真实认证判定（需求 8）：以 online_list 为准，返回 (online, row, reason)。
@@ -878,6 +917,19 @@ def is_online(ip, *, api_base=DEFAULT_PORTAL_API, source_ip=None, timeout=DEFAUL
         if _ip_equal(row.get("online_ip"), target):
             return True, row, "%s 命中目标 %s (session=%s)" % (
                 base_reason, target, row.get("online_session"))
+
+    # 家用路由器 NAT 后，门户按请求来源反查并返回 WAN 地址，而不是本机私网 IP。
+    # 仅对 RFC1918 私网目标放宽；校园网直连 10.x 仍必须严格精确匹配。
+    if _is_nat_private_ip(target):
+        try:
+            total_online = int(total) >= 1
+        except (TypeError, ValueError):
+            total_online = False
+        if rows or total_online:
+            row = rows[0] if rows else None
+            wan_ip = (row or {}).get("online_ip", "unknown")
+            return True, row, "%s NAT 出口在线: online_ip=%s target=%s" % (
+                base_reason, wan_ip, target)
 
     return False, None, "%s 不含目标 %s" % (base_reason, target)
 
