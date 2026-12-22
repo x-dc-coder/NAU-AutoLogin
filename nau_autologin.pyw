@@ -44,6 +44,7 @@ import ctypes
 from ctypes import wintypes
 import configparser
 import re
+import random
 
 # ==================== 平台无关核心层 / 唯一认证实现 ====================
 # 多人并行开发期模块可能短暂缺失，因此 import 失败不允许让守护进程崩在启动阶段:
@@ -245,13 +246,21 @@ def load_settings():
 
         # 故障转移
         "CHECK_INTERVAL": cfg.getint("failover", "check_interval", fallback=30),
-        "DISCONNECT_WLAN_WHEN_WIRED_HEALTHY": cfg.getboolean("failover", "disconnect_wlan_when_wired_healthy", fallback=True),
+        "DISCONNECT_WLAN_WHEN_WIRED_HEALTHY": cfg.getboolean("failover", "disconnect_wlan_when_wired_healthy", fallback=False),
         "WIRED_STABLE_CYCLES": cfg.getint("failover", "wired_stable_cycles", fallback=2),
+        "FAIL_THRESHOLD": cfg.getint("failover", "fail_threshold", fallback=2),
+        "NO_SESSION_RECHECK_SECONDS": cfg.getfloat("failover", "no_session_recheck_seconds", fallback=3),
+        "WIRED_AUTH_MODE": cfg.get("failover", "wired_auth_mode", fallback="auto").strip().lower(),
+        "STANDBY_DEFER_CYCLES": cfg.getint("failover", "standby_defer_cycles", fallback=2),
+        "LOGIN_JITTER_SECONDS": cfg.getfloat("failover", "login_jitter_seconds", fallback=3.0),
+        "LOGIN_WINDOW_SECONDS": cfg.getint("failover", "login_window_seconds", fallback=600),
+        "MAX_LOGINS_PER_WINDOW": cfg.getint("failover", "max_logins_per_window", fallback=3),
+        "RELEASE_WLAN_SESSION_ON_WIRED_HEALTHY": cfg.getboolean("failover", "release_wlan_session_on_wired_healthy", fallback=True),
         "ALLOW_OVERRIDE_OTHER_SSID": cfg.getboolean("failover", "allow_override_other_ssid", fallback=False),
         "MANAGE_ROUTE_METRIC": cfg.getboolean("failover", "manage_route_metric", fallback=True),
 
         # AP 优选
-        "ENABLE_AP_OPTIMIZE": cfg.getboolean("ap_optimization", "enable_ap_optimize", fallback=True),
+        "ENABLE_AP_OPTIMIZE": cfg.getboolean("ap_optimization", "enable_ap_optimize", fallback=False),
         "WEAK_SIGNAL_THRESHOLD": cfg.getint("ap_optimization", "weak_signal_threshold", fallback=45),
         "HIGH_RTT_THRESHOLD_MS": cfg.getint("ap_optimization", "high_rtt_threshold_ms", fallback=150),
         "DEBOUNCE_CYCLES": cfg.getint("ap_optimization", "debounce_cycles", fallback=2),
@@ -532,7 +541,7 @@ def set_interface_metric(iface_name, metric, *, command_fn=None):
         return True
     escaped_alias = iface_name.replace("'", "''")
     script = (f"Set-NetIPInterface -InterfaceAlias '{escaped_alias}' "
-              f"-AddressFamily IPv4 -Metric {metric} -ErrorAction Stop | Out-Null")
+              f"-AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric {metric} -ErrorAction Stop | Out-Null")
     try:
         runner = command_fn or run_silent_cmd
         rc, out = runner(["powershell", "-NoProfile", "-NonInteractive", "-Command", script])
@@ -544,6 +553,17 @@ def set_interface_metric(iface_name, metric, *, command_fn=None):
         return False
     _INTERFACE_METRIC_STATE[iface_name] = metric
     return True
+
+
+def sync_adapter_metric(iface_name, adapter_info, metric, *, command_fn=None):
+    """仅对已连接且持有 IPv4 的网卡下发 metric；掉线时清理去抖缓存。"""
+    iface_name = str(iface_name or "").strip()
+    info = adapter_info or {}
+    if info.get("state") != "connected" or not info.get("ip"):
+        _INTERFACE_METRIC_STATE.pop(iface_name, None)
+        return False
+    return set_interface_metric(iface_name, metric, command_fn=command_fn)
+
 
 def run_silent_cmd(cmd_list, timeout=8):
     """静默执行外部命令，杜绝控制台弹窗"""
@@ -560,16 +580,23 @@ def run_silent_cmd(cmd_list, timeout=8):
             creationflags=CREATE_NO_WINDOW,
             startupinfo=startupinfo
         )
-        for enc in ["utf-8", "gbk", "cp936"]:
-            try:
-                return p.returncode, p.stdout.decode(enc)
-            except UnicodeDecodeError:
-                continue
-        return p.returncode, p.stdout.decode("utf-8", errors="replace")
+        def decode(raw):
+            for enc in ["utf-8", "gbk", "cp936"]:
+                try:
+                    return raw.decode(enc)
+                except UnicodeDecodeError:
+                    continue
+            return raw.decode("utf-8", errors="replace")
+
+        stdout = decode(p.stdout or b"")
+        stderr = decode(p.stderr or b"")
+        if p.returncode != 0 and stderr.strip():
+            return p.returncode, (stdout + ("\n" if stdout.strip() else "") + stderr).strip()
+        return p.returncode, stdout
     except Exception as e:
         return -1, str(e)
 
-def get_wlan_detail():
+def get_wlan_detail(wlan_name="WLAN"):
     """解析当前连接无线网卡的详细状态、BSSID、信道、信号及协商速率"""
     res = {
         "connected": False,
@@ -582,6 +609,7 @@ def get_wlan_detail():
         "rx_rate": 0.0,
         "tx_rate": 0.0
     }
+    explicit_disconnected = False
     rc, out = run_silent_cmd(["netsh", "wlan", "show", "interfaces"])
     if rc == 0:
         for line in out.splitlines():
@@ -592,7 +620,12 @@ def get_wlan_detail():
             k_lower = k.lower()
             
             if k_lower in ("state", "状态"):
-                res["connected"] = ("connected" in v.lower() or "已连接" in v)
+                state_text = v.strip().lower()
+                disconnected = ("disconnected" in state_text or "未连接" in state_text
+                                or "已断开" in state_text)
+                explicit_disconnected = disconnected
+                res["connected"] = (not disconnected
+                                    and ("connected" in state_text or "已连接" in state_text))
             elif k_lower in ("ssid",):
                 res["ssid"] = v
             elif k_lower in ("profile", "配置文件"):
@@ -619,9 +652,10 @@ def get_wlan_detail():
                     res["tx_rate"] = float(m.group(1))
 
     # Windows 11 非管理员或未开启位置服务时 netsh wlan show interfaces 可能会受限 (错误码 5)
-    if not res["connected"] or not res["ssid"]:
+    if not explicit_disconnected and (not res["connected"] or not res["ssid"]):
         try:
-            rc2, out2 = run_silent_cmd(["powershell", "-NoProfile", "-Command", "(Get-NetConnectionProfile -InterfaceAlias WLAN -ErrorAction SilentlyContinue).Name"], timeout=4)
+            safe_name = str(wlan_name or "WLAN").replace("'", "''")
+            rc2, out2 = run_silent_cmd(["powershell", "-NoProfile", "-Command", "(Get-NetConnectionProfile -InterfaceAlias '%s' -ErrorAction SilentlyContinue).Name" % safe_name], timeout=4)
             if rc2 == 0 and out2.strip():
                 name = out2.strip()
                 res["connected"] = True
@@ -883,6 +917,151 @@ def check_external_probe(probe_url, source_ip=None, timeout=8):
         return False, "captive portal page detected (status=200, final=%s)" % final_url
     return True, "external probe 200 OK"
 
+
+LINK_HEALTHY = "HEALTHY"
+LINK_NEED_LOGIN = "NEED_LOGIN"
+LINK_DNS_DEGRADED = "DNS_DEGRADED"
+LINK_UPSTREAM_DEGRADED = "UPSTREAM_DEGRADED"
+LINK_PORTAL_UNREACHABLE = "PORTAL_UNREACHABLE"
+
+
+def evaluate_link_state(portal_ip, local_ip, detect_url, settings, *, probe_fn=None,
+                        portal_check_fn=None, tcp_probe_fn=None, sleep_fn=time.sleep):
+    """探针优先判活；门户在线但外网不通时只报告劣化，绝不直接触发重登。"""
+    probe = probe_fn or check_external_probe
+    portal_check = portal_check_fn or check_portal_online
+    if tcp_probe_fn is None:
+        tcp_probe_fn = getattr(nau_core, "tcp_ping_probe", None)
+
+    def probe_once():
+        try:
+            ok, message = probe(detect_url, source_ip=local_ip)
+            return bool(ok), str(message or "")
+        except Exception as exc:
+            return False, "external probe error: %s" % exc
+
+    def portal_once():
+        try:
+            return portal_check(portal_ip, local_ip, bind_source=True, settings=settings)
+        except Exception as exc:
+            return QUERY_ERROR, None, "portal check error: %s" % exc
+
+    probe_ok, probe_msg = probe_once()
+    if probe_ok:
+        return LINK_HEALTHY, probe_msg
+
+    state, _row, reason = portal_once()
+    if state == SESSION_ACTIVE:
+        try:
+            tcp_ok, tcp_msg = tcp_probe_fn(source_ip=local_ip) if tcp_probe_fn else (False, "TCP 探针不可用")
+        except Exception as exc:
+            tcp_ok, tcp_msg = False, "tcp probe error: %s" % exc
+        if tcp_ok:
+            return LINK_DNS_DEGRADED, "门户在线但外网 HTTP 探针失败，纯 IP TCP 可达: %s" % tcp_msg
+        return LINK_UPSTREAM_DEGRADED, "门户在线但外网探针与 TCP 均不通: %s" % reason
+    if state == QUERY_ERROR:
+        return LINK_PORTAL_UNREACHABLE, reason
+    if state != NO_SESSION:
+        return LINK_PORTAL_UNREACHABLE, reason
+
+    try:
+        recheck_seconds = float(settings.get("NO_SESSION_RECHECK_SECONDS", 3) or 0)
+    except (TypeError, ValueError):
+        recheck_seconds = 3.0
+    if recheck_seconds > 0:
+        sleep_fn(recheck_seconds)
+
+    probe_ok, probe_msg = probe_once()
+    if probe_ok:
+        return LINK_HEALTHY, "二次探针恢复: %s" % probe_msg
+    state, _row, reason = portal_once()
+    if state == SESSION_ACTIVE:
+        return LINK_UPSTREAM_DEGRADED, "二次复核门户在线但外网仍不通: %s" % reason
+    if state == QUERY_ERROR:
+        return LINK_PORTAL_UNREACHABLE, "二次复核门户不可达: %s" % reason
+    return LINK_NEED_LOGIN, "连续两次确认未在线: %s" % reason
+
+
+class WindowsLoginGuard:
+    """纯内存登录频率守卫：滑动窗口硬熔断 + 分通道指数冷却 + NAT 错峰。"""
+
+    def __init__(self, login_window_seconds=600, max_logins_per_window=3, *,
+                 now_fn=None, sleep_fn=None, random_fn=None, logger=None):
+        self.login_window_seconds = max(1, int(login_window_seconds))
+        self.max_logins_per_window = max(1, int(max_logins_per_window))
+        self.now_fn = now_fn or time.monotonic
+        self.sleep_fn = sleep_fn or time.sleep
+        self.random_fn = random_fn or random.uniform
+        self.logger = logger or log
+        self.login_times = []
+        self.failure_streaks = {}
+        self.cooldown_until = {}
+        self.defer_cycles = {}
+
+    def _prune(self):
+        cutoff = self.now_fn() - self.login_window_seconds
+        self.login_times = [stamp for stamp in self.login_times if stamp > cutoff]
+
+    def can_login(self, channel):
+        self._prune()
+        if self.now_fn() < self.cooldown_until.get(channel, 0):
+            return False, "通道 %s 冷却中至 %.1f" % (
+                channel, self.cooldown_until.get(channel, 0))
+        if len(self.login_times) >= self.max_logins_per_window:
+            return False, "%s 秒登录窗口已达 %d 次，硬熔断" % (
+                self.login_window_seconds, self.max_logins_per_window)
+        return True, ""
+
+    def record_login(self, channel):
+        self._prune()
+        self.login_times.append(self.now_fn())
+
+    def record_failure(self, channel):
+        streak = self.failure_streaks.get(channel, 0) + 1
+        self.failure_streaks[channel] = streak
+        delay = (60, 180, 600)[min(streak - 1, 2)]
+        self.cooldown_until[channel] = self.now_fn() + delay
+        self.logger("WARN", "通道 %s 登录失败，进入 %ds 冷却（连续 %d 次）" % (
+            channel, delay, streak))
+
+    def mark_healthy(self, channel):
+        self.failure_streaks.pop(channel, None)
+        self.cooldown_until.pop(channel, None)
+        self.defer_cycles.pop(channel, None)
+
+    def before_login(self, channel, local_ip, settings, *, probe_fn=None):
+        """返回 (允许登录, 原因, 已由其他设备恢复在线)。"""
+        allowed, reason = self.can_login(channel)
+        if not allowed:
+            return False, reason, False
+
+        is_nat = bool(nau_core and nau_core._is_nat_private_ip(local_ip))
+        mode = str(settings.get("WIRED_AUTH_MODE", "auto") or "auto").lower()
+        if channel == "wired" and is_nat and mode == "standby":
+            count = self.defer_cycles.get(channel, 0) + 1
+            self.defer_cycles[channel] = count
+            limit = max(0, int(settings.get("STANDBY_DEFER_CYCLES", 2) or 0))
+            if count <= limit:
+                return False, "有线 NAT 备用模式礼让路由器内设备（%d/%d）" % (count, limit), False
+
+        try:
+            jitter = float(settings.get("LOGIN_JITTER_SECONDS", 3.0) or 0)
+        except (TypeError, ValueError):
+            jitter = 3.0
+        if channel == "wired" and is_nat and jitter > 0:
+            delay = max(0.0, float(self.random_fn(0, jitter)))
+            self.sleep_fn(delay)
+            probe = probe_fn or check_external_probe
+            try:
+                ok, message = probe(settings.get("DETECT_URL", ""), source_ip=local_ip)
+            except Exception as exc:
+                ok, message = False, str(exc)
+            if ok:
+                self.mark_healthy(channel)
+                return False, "错峰复核已恢复在线，跳过登录: %s" % message, True
+        return True, "", False
+
+
 def build_auth_config(portal_ip, settings):
     """
     把 settings 组装成 nau_auth.AuthConfig。
@@ -906,7 +1085,8 @@ def build_auth_config(portal_ip, settings):
         cookie_file=(settings.get("COOKIE_FILE") or ""),
     )
 
-def portal_login(portal_ip, local_ip, settings, bind_source=True):
+def portal_login(portal_ip, local_ip, settings, bind_source=True, *, sleep_fn=None,
+                 probe_fn=None, portal_check_fn=None):
     """
     门户登录：进程内调用 nau_auth.login(cfg, source_ip=local_ip)（需求 5+9）。
 
@@ -954,17 +1134,380 @@ def portal_login(portal_ip, local_ip, settings, bind_source=True):
 
     if ok:
         if verified is True:
-            suffix = "门户已确认在线"
-        elif verified is False:
-            suffix = "CAS 已取票但门户判活仍为离线（%s），以探针结果为准" % verify_reason
-        else:
-            suffix = "门户判活未确认（%s）" % (verify_reason or "查询失败")
-        return True, "CAS 登录成功: %s；%s；尝试 %d 次" % (msg, suffix, len(attempts) or 1)
+            return True, "CAS 登录成功: %s；门户已确认在线；尝试 %d 次" % (
+                msg, len(attempts) or 1)
+
+        # CAS 取票不等于门户放行。等待一次短同步期，再用绑源外网探针/门户复核。
+        (sleep_fn or time.sleep)(1.5)
+        probe = probe_fn or check_external_probe
+        try:
+            probe_ok, probe_msg = probe(
+                settings.get("DETECT_URL", ""), source_ip=local_ip, timeout=5)
+        except Exception as exc:
+            probe_ok, probe_msg = False, str(exc)
+        if probe_ok:
+            return True, "CAS 登录成功: %s；外网探针已放行（%s）；尝试 %d 次" % (
+                msg, probe_msg, len(attempts) or 1)
+
+        portal_check = portal_check_fn or check_portal_online
+        try:
+            state, _row, portal_msg = portal_check(
+                portal_ip, local_ip, bind_source=True, settings=settings)
+        except Exception as exc:
+            state, portal_msg = QUERY_ERROR, str(exc)
+        if state == SESSION_ACTIVE:
+            return True, "CAS 登录成功: %s；门户已确认在线（%s）；尝试 %d 次" % (
+                msg, portal_msg, len(attempts) or 1)
+
+        detail["verified"] = False
+        detail["verify_reason"] = "%s; probe=%s; portal=%s" % (
+            verify_reason or "未确认", probe_msg, portal_msg)
+        return False, "CAS 已取票但门户未放行且外网探针不通: %s" % detail["verify_reason"]
 
     last_reason = ""
     if attempts:
         last_reason = str(attempts[-1].get("reason", ""))
     return False, "CAS 登录失败: %s%s" % (msg, ("；末次原因: %s" % last_reason) if last_reason else "")
+
+class WindowsFailoverController:
+    """Windows 双通道状态机：有线优先、劣化防抖、无线兜底与单会话收敛。"""
+
+    def __init__(self, *, guard=None, now_fn=None, sleep_fn=None, random_fn=None,
+                 adapter_fn=None, wlan_detail_fn=None, evaluate_fn=None,
+                 login_fn=None, probe_fn=None, portal_check_fn=None,
+                 metric_fn=None, cleanup_fn=None, connect_fn=None,
+                 disconnect_fn=None, mac_fn=None, logger=None):
+        self._auto_guard = guard is None
+        self.guard = guard or WindowsLoginGuard(
+            now_fn=now_fn, sleep_fn=sleep_fn, random_fn=random_fn, logger=logger)
+        self.now_fn = now_fn or time.monotonic
+        self.sleep_fn = sleep_fn or time.sleep
+        self.random_fn = random_fn or random.uniform
+        self.adapter_fn = adapter_fn
+        self.wlan_detail_fn = wlan_detail_fn
+        self.evaluate_fn = evaluate_fn
+        self.login_fn = login_fn
+        self.probe_fn = probe_fn
+        self.portal_check_fn = portal_check_fn
+        self.metric_fn = metric_fn
+        self.cleanup_fn = cleanup_fn
+        self.connect_fn = connect_fn
+        self.disconnect_fn = disconnect_fn
+        self.mac_fn = mac_fn
+        self.logger = logger or log
+        self.settings = {}
+        self.wired_is_healthy = False
+        self.wired_healthy_cycles = 0
+        self.wired_fail_cycles = 0
+        self.released_wlan_ip = None
+        self._last_wlan_ip = None
+        self.wlan_degraded_cycles = 0
+        self.last_reassociate_time = 0
+        self.daily_reassociate_count = 0
+        self.current_day = date.today()
+        self._wlan_dhcp_retries = 0
+        self._waiting_wlan_dhcp = False
+        self._degraded_pending = False
+        self._last_step_healthy = False
+        self._failure_streak = 0
+
+    def _adapters(self):
+        return (self.adapter_fn or get_all_adapters)()
+
+    def _wlan_detail(self):
+        if self.wlan_detail_fn is not None:
+            return self.wlan_detail_fn()
+        return get_wlan_detail(self.settings.get("WLAN_NAME", "WLAN"))
+
+    def _evaluate(self, portal_ip, local_ip, detect_url, settings):
+        return (self.evaluate_fn or evaluate_link_state)(
+            portal_ip, local_ip, detect_url, settings,
+            probe_fn=self.probe_fn, portal_check_fn=self.portal_check_fn,
+            tcp_probe_fn=getattr(nau_core, "tcp_ping_probe", None),
+            sleep_fn=self.sleep_fn)
+
+    def _metric(self, iface_name, adapter_info, metric):
+        return (self.metric_fn or sync_adapter_metric)(iface_name, adapter_info, metric)
+
+    def _cleanup(self, adapter_key, current_ip, settings):
+        (self.cleanup_fn or session_cleanup)(adapter_key, current_ip, settings)
+
+    def _login_channel(self, channel, portal_ip, local_ip, settings):
+        allowed, reason, already_online = self.guard.before_login(
+            channel, local_ip, settings, probe_fn=self.probe_fn)
+        if already_online:
+            self.guard.mark_healthy(channel)
+            return True, reason
+        if not allowed:
+            self.logger("INFO", "%s 门户登录跳过: %s" % (channel, reason))
+            return False, reason
+        self.guard.record_login(channel)
+        login = self.login_fn or portal_login
+        ok, message = login(portal_ip, local_ip, settings, bind_source=True)
+        if ok:
+            self.guard.mark_healthy(channel)
+            self.logger("INFO", "%s 门户登录成功: %s" % (channel, message))
+            return True, message
+        self.guard.record_failure(channel)
+        self.logger("ERROR", "%s 门户登录失败: %s" % (channel, message))
+        return False, message
+
+    def _release_wlan_session(self, settings, wlan_name, wlan_info, curr_ssid=None):
+        if not settings.get("RELEASE_WLAN_SESSION_ON_WIRED_HEALTHY", True):
+            return
+        if curr_ssid and curr_ssid != settings["WLAN_PROFILE"]:
+            return
+        wlan_ip = str((wlan_info or {}).get("ip") or "")
+        if not wlan_ip or nau_core is None or nau_core._is_nat_private_ip(wlan_ip):
+            return
+        if wlan_ip == self.released_wlan_ip:
+            return
+        portal_check = self.portal_check_fn or check_portal_online
+        state, row, reason = portal_check(
+            settings["PORTAL_IP"], wlan_ip, bind_source=True, settings=settings)
+        if state == NO_SESSION:
+            self.released_wlan_ip = wlan_ip
+            return
+        if state != SESSION_ACTIVE:
+            self.logger("WARN", "无线直连会话释放前复核失败，暂不注销: %s" % reason)
+            return
+        mac = (self.mac_fn or get_local_mac)(wlan_name) or (row or {}).get("online_mac", "")
+        if not mac:
+            self.logger("WARN", "无线直连会话 %s 无 MAC，拒绝注销" % wlan_ip)
+            return
+        try:
+            ok, message = nau_core.logout(
+                wlan_ip, mac, api_base=portal_api_base(settings),
+                account=settings.get("USERNAME", ""))
+        except Exception as exc:
+            self.logger("WARN", "释放无线直连会话异常: %s" % exc)
+            return
+        if ok:
+            self.released_wlan_ip = wlan_ip
+            self.logger("INFO", "已定向释放无线直连会话 %s: %s" % (wlan_ip, message))
+        else:
+            self.logger("WARN", "无线直连会话 %s 释放未确认: %s" % (wlan_ip, message))
+
+    def _maybe_optimize_ap(self, settings, wlan_info):
+        if not settings.get("ENABLE_AP_OPTIMIZE", False):
+            return
+        today = date.today()
+        if today != self.current_day:
+            self.current_day = today
+            self.daily_reassociate_count = 0
+        status = self._wlan_detail()
+        signal = status.get("signal", 0)
+        rtt = measure_gateway_rtt((wlan_info or {}).get("gateway"))
+        degraded = ((signal > 0 and signal <= settings["WEAK_SIGNAL_THRESHOLD"])
+                    or (rtt is not None and rtt >= settings["HIGH_RTT_THRESHOLD_MS"]))
+        self.wlan_degraded_cycles = self.wlan_degraded_cycles + 1 if degraded else 0
+        if self.wlan_degraded_cycles < settings["DEBOUNCE_CYCLES"]:
+            return
+        now = time.time()
+        if (now - self.last_reassociate_time < settings["COOLDOWN_SECONDS"]
+                or self.daily_reassociate_count >= settings["MAX_DAILY_REASSOCIATIONS"]):
+            return
+        candidates = scan_candidate_aps(settings["WLAN_PROFILE"])
+        if not candidates:
+            self.wlan_degraded_cycles = 0
+            return
+        best = candidates[0]
+        if best["signal"] < signal + settings["HYSTERESIS_MARGIN"]:
+            self.wlan_degraded_cycles = 0
+            return
+        trigger_ap_reassociate(settings["WLAN_PROFILE"])
+        self.last_reassociate_time = now
+        self.daily_reassociate_count += 1
+        self.wlan_degraded_cycles = 0
+        self.sleep_fn(3)
+        new_ip = (self._adapters().get(settings["WLAN_NAME"]) or {}).get("ip")
+        if new_ip:
+            state, _msg = self._evaluate(
+                settings["PORTAL_IP"], new_ip, settings["DETECT_URL"], settings)
+            if state == LINK_NEED_LOGIN:
+                self._login_channel("wlan", settings["PORTAL_IP"], new_ip, settings)
+            self._cleanup(settings["WLAN_NAME"], new_ip, settings)
+
+    def step(self, settings):
+        """执行一个完整调度周期；任一通道可用返回 True。"""
+        self.settings = settings
+        self._failure_streak = 0 if self._last_step_healthy else self._failure_streak + 1
+        self._waiting_wlan_dhcp = False
+        self._degraded_pending = False
+        if self._auto_guard:
+            self.guard.login_window_seconds = max(
+                1, int(settings.get("LOGIN_WINDOW_SECONDS", 600) or 600))
+            self.guard.max_logins_per_window = max(
+                1, int(settings.get("MAX_LOGINS_PER_WINDOW", 3) or 3))
+        eth_name = settings["ETH_NAME"]
+        wlan_name = settings["WLAN_NAME"]
+        wlan_profile = settings["WLAN_PROFILE"]
+        portal_ip = settings["PORTAL_IP"]
+        detect_url = settings["DETECT_URL"]
+        adapters = self._adapters()
+        eth_info = adapters.get(eth_name, {"state": "disconnected", "ip": None})
+        wlan_info = adapters.get(wlan_name, {"state": "disconnected", "ip": None})
+        current_wlan_ip = str((wlan_info or {}).get("ip") or "")
+        if current_wlan_ip != self._last_wlan_ip:
+            self.released_wlan_ip = None
+            self._last_wlan_ip = current_wlan_ip
+
+        wired_healthy = False
+        degraded_pending = False
+        if eth_info.get("state") == "connected" and eth_info.get("ip"):
+            state, reason = self._evaluate(portal_ip, eth_info["ip"], detect_url, settings)
+            if state == LINK_HEALTHY:
+                wired_healthy = True
+            elif state == LINK_NEED_LOGIN:
+                wired_healthy, _reason = self._login_channel(
+                    "wired", portal_ip, eth_info["ip"], settings)
+            else:
+                self.wired_fail_cycles += 1
+                threshold = max(1, int(settings.get("FAIL_THRESHOLD", 2) or 2))
+                if self.wired_is_healthy and self.wired_fail_cycles < threshold:
+                    degraded_pending = True
+                    wired_healthy = self.wired_is_healthy
+                self.logger("WARN", "有线通道劣化 (%d/%d): %s; %s" % (
+                    self.wired_fail_cycles, threshold, state, reason))
+        else:
+            self.wired_fail_cycles = 0
+
+        if degraded_pending:
+            self._degraded_pending = True
+            self.wired_is_healthy = wired_healthy
+            self.wired_healthy_cycles = 0
+            return self._step_result(wired_healthy)
+
+        if wired_healthy:
+            self.wired_is_healthy = True
+            self.wired_fail_cycles = 0
+            self.wired_healthy_cycles += 1
+            self.guard.mark_healthy("wired")
+            if settings.get("MANAGE_ROUTE_METRIC", True):
+                self._metric(eth_name, eth_info, 25)
+                if wlan_info.get("state") == "connected" and wlan_info.get("ip"):
+                    self._metric(wlan_name, wlan_info, 45)
+            self._cleanup(eth_name, eth_info["ip"], settings)
+            wlan_detail = self._wlan_detail()
+            curr_ssid = wlan_detail.get("ssid")
+            stable_target = max(1, int(settings.get("WIRED_STABLE_CYCLES", 2) or 2))
+            if self.wired_healthy_cycles <= stable_target or self.wired_healthy_cycles % 20 == 0:
+                self.logger("INFO", "WIRED OK (ip=%s, stable_cycles=%d/%d)" % (
+                    eth_info["ip"], self.wired_healthy_cycles, stable_target))
+            if self.wired_healthy_cycles >= stable_target:
+                self._release_wlan_session(settings, wlan_name, wlan_info, curr_ssid)
+                if settings.get("DISCONNECT_WLAN_WHEN_WIRED_HEALTHY", False):
+                    may_disconnect = (settings.get("ALLOW_OVERRIDE_OTHER_SSID", False)
+                                      or (bool(curr_ssid) and curr_ssid == wlan_profile))
+                    if wlan_info.get("state") == "connected" and may_disconnect:
+                        (self.disconnect_fn or disconnect_wlan)()
+                        self.sleep_fn(1)
+                        probe = self.probe_fn or check_external_probe
+                        probe_ok, _msg = probe(
+                            detect_url, source_ip=eth_info["ip"], timeout=5)
+                        if not probe_ok:
+                            (self.connect_fn or connect_wlan)(wlan_profile)
+                            self.wired_healthy_cycles = 0
+            return self._step_result(True)
+
+        self.wired_is_healthy = False
+        self.wired_healthy_cycles = 0
+        if settings.get("MANAGE_ROUTE_METRIC", True):
+            if eth_info.get("state") == "connected" and eth_info.get("ip"):
+                self._metric(eth_name, eth_info, 80)
+            if wlan_info.get("state") == "connected" and wlan_info.get("ip"):
+                self._metric(wlan_name, wlan_info, 25)
+
+        wlan_detail = self._wlan_detail()
+        curr_ssid = wlan_detail.get("ssid")
+        wlan_connected = bool(wlan_detail.get("connected"))
+        if (wlan_connected and not curr_ssid
+                and not settings.get("ALLOW_OVERRIDE_OTHER_SSID", False)):
+            self._wlan_dhcp_retries = 0
+            wlan_ip = (wlan_info or {}).get("ip")
+            if wlan_info.get("state") == "connected" and wlan_ip:
+                probe = self.probe_fn or check_external_probe
+                probe_ok, probe_msg = probe(detect_url, source_ip=wlan_ip)
+                if probe_ok:
+                    self.released_wlan_ip = None
+                    self.guard.mark_healthy("wlan")
+                    self.logger("INFO", "尊重用户当前 Wi-Fi 未知，外网已连通: %s" % probe_msg)
+                    return self._step_result(True)
+            self.logger("WARN", "当前 Wi-Fi 已连接但 SSID 未知，仅探测并保持等待")
+            return self._step_result(False)
+
+        if (wlan_connected and curr_ssid and curr_ssid != wlan_profile
+                and not settings.get("ALLOW_OVERRIDE_OTHER_SSID", False)):
+            self._wlan_dhcp_retries = 0
+            wlan_ip = (wlan_info or {}).get("ip")
+            if wlan_info.get("state") == "connected" and wlan_ip:
+                probe = self.probe_fn or check_external_probe
+                probe_ok, probe_msg = probe(detect_url, source_ip=wlan_ip)
+                if probe_ok:
+                    self.released_wlan_ip = None
+                    self.guard.mark_healthy("wlan")
+                    self.logger("INFO", "尊重用户当前 Wi-Fi %s，外网已连通: %s" % (
+                        curr_ssid, probe_msg))
+                    return self._step_result(True)
+                if nau_core is not None and nau_core._is_nat_private_ip(wlan_ip):
+                    portal_check = self.portal_check_fn or check_portal_online
+                    state, _row, reason = portal_check(
+                        portal_ip, wlan_ip, bind_source=True, settings=settings)
+                    if state == NO_SESSION:
+                        ok, _msg = self._login_channel("wlan", portal_ip, wlan_ip, settings)
+                        return self._step_result(ok)
+                self.logger("WARN", "用户当前 Wi-Fi %s 不通且不是可登录的路由器内网，保持等待: %s" % (
+                    curr_ssid or "未知", probe_msg))
+            return self._step_result(False)
+
+        if not wlan_connected or curr_ssid != wlan_profile:
+            self._wlan_dhcp_retries += 1
+            self._waiting_wlan_dhcp = True
+            (self.connect_fn or connect_wlan)(wlan_profile)
+            for _ in range(5):
+                self.sleep_fn(2)
+                adapters = self._adapters()
+                wlan_info = adapters.get(wlan_name, {"state": "disconnected", "ip": None})
+                if wlan_info.get("state") == "connected" and wlan_info.get("ip"):
+                    self._wlan_dhcp_retries = 0
+                    self._waiting_wlan_dhcp = False
+                    break
+
+        wlan_ip = (wlan_info or {}).get("ip")
+        if wlan_info.get("state") != "connected" or not wlan_ip:
+            self.logger("WARN", "WLAN 正在关联或尚未取得 IPv4，等待下一周期")
+            return self._step_result(False)
+        if settings.get("MANAGE_ROUTE_METRIC", True):
+            self._metric(wlan_name, wlan_info, 25)
+        self.released_wlan_ip = None
+        state, reason = self._evaluate(portal_ip, wlan_ip, detect_url, settings)
+        if state == LINK_HEALTHY:
+            self.guard.mark_healthy("wlan")
+        elif state == LINK_NEED_LOGIN:
+            ok, _reason = self._login_channel("wlan", portal_ip, wlan_ip, settings)
+            if not ok:
+                return self._step_result(False)
+        else:
+            self.logger("WARN", "无线通道 %s: %s；本轮不重复登录" % (state, reason))
+            return self._step_result(False)
+        self._cleanup(wlan_name, wlan_ip, settings)
+        self._maybe_optimize_ap(settings, wlan_info)
+        return self._step_result(True)
+
+    def _step_result(self, healthy):
+        self._last_step_healthy = bool(healthy)
+        return bool(healthy)
+
+    def next_sleep_seconds(self, settings):
+        if self._waiting_wlan_dhcp and self._wlan_dhcp_retries < 2:
+            return 5
+        if self._degraded_pending:
+            return 5
+        if self._last_step_healthy:
+            return settings["CHECK_INTERVAL"]
+        interval = max(1, int(settings.get("CHECK_INTERVAL", 30) or 30))
+        return min(interval * (2 ** max(0, self._failure_streak - 1)), 120)
+
 
 # ==================== 核心守护进程循环 ====================
 
@@ -1023,7 +1566,7 @@ def log_startup_banner(settings):
     log("INFO", "========================================================")
 
 def run_daemon():
-    """主调度循环"""
+    """主调度循环：每轮由可单测的双通道状态机完成决策。"""
     global _RUNTIME_SETTINGS
     settings = load_settings()
     _RUNTIME_SETTINGS = settings
@@ -1034,261 +1577,14 @@ def run_daemon():
         sys.exit(0)
 
     log_startup_banner(settings)
-
-    check_interval = settings["CHECK_INTERVAL"]
-    wired_stable_target = settings["WIRED_STABLE_CYCLES"]
-    disconnect_wlan_on_wired = settings["DISCONNECT_WLAN_WHEN_WIRED_HEALTHY"]
-    allow_override_other_ssid = settings["ALLOW_OVERRIDE_OTHER_SSID"]
-    manage_route_metric = settings["MANAGE_ROUTE_METRIC"]
-
-    wired_healthy_cycles = 0
-    wired_query_err_count = 0
-    backoff = check_interval
-
-    # AP 优选状态跟踪
-    wlan_degraded_cycles = 0
-    last_reassociate_time = 0
-    daily_reassociate_count = 0
-    current_day = date.today()
-
+    controller = WindowsFailoverController()
     while True:
         try:
-            # 每日重选计数器重置
-            today = date.today()
-            if today != current_day:
-                current_day = today
-                daily_reassociate_count = 0
-
-            eth_name = settings["ETH_NAME"]
-            wlan_name = settings["WLAN_NAME"]
-            wlan_profile = settings["WLAN_PROFILE"]
-            portal_ip = settings["PORTAL_IP"]
-            detect_url = settings["DETECT_URL"]
-
-            # 1. 毫秒级内存直读网卡信息
-            all_adapters = get_all_adapters()
-            eth_info = all_adapters.get(eth_name, {"state": "disconnected", "ip": None, "gateway": None})
-            wlan_info = all_adapters.get(wlan_name, {"state": "disconnected", "ip": None, "gateway": None})
-
-            wired_is_healthy = False
-
-            # ----------------- 步骤 1: 评估有线网络 -----------------
-            if eth_info["state"] == "connected" and eth_info["ip"]:
-                eth_ip = eth_info["ip"]
-                # 需求 4：判活必须绑有线源 IP
-                sess_state, sess, reason = check_portal_online(
-                    portal_ip, eth_ip, bind_source=True, settings=settings)
-
-                if sess_state == SESSION_ACTIVE:
-                    wired_query_err_count = 0
-                    probe_ok, probe_msg = check_external_probe(detect_url, source_ip=eth_ip)
-                    if probe_ok:
-                        wired_is_healthy = True
-                    else:
-                        log("WARN", "Wired portal online but external probe failed: %s" % probe_msg)
-                elif sess_state == NO_SESSION:
-                    wired_query_err_count = 0
-                    log("WARN", "Wired link is UP (%s) but no portal session. Logging in..." % eth_ip)
-                    # 需求 4/5：登录同样必须针对有线 IP 完成认证
-                    ok, login_msg = portal_login(portal_ip, eth_ip, settings, bind_source=True)
-                    if ok:
-                        log("INFO", "Wired portal login success: %s" % login_msg)
-                        probe_ok, probe_msg = check_external_probe(detect_url, source_ip=eth_ip)
-                        if probe_ok:
-                            wired_is_healthy = True
-                    else:
-                        log("ERROR", "Wired portal login failed: %s" % login_msg)
-                else:
-                    # QUERY_ERROR：查询失败 ≠ 掉线，前两次沿用上一状态，避免抖动触发登录
-                    wired_query_err_count += 1
-                    log("WARN", "Wired portal query transient error (%d/3): %s" % (
-                        wired_query_err_count, reason))
-                    if wired_query_err_count < 3 and wired_healthy_cycles > 0:
-                        wired_is_healthy = True
-
-            # ----------------- 步骤 2: 有线决策与平滑回切 -----------------
-            if wired_is_healthy:
-                wired_healthy_cycles += 1
-                backoff = check_interval
-                log("INFO", "WIRED OK (ip=%s, stable_cycles=%d/%d)" % (
-                    eth_info["ip"], wired_healthy_cycles, wired_stable_target))
-                if manage_route_metric:
-                    set_interface_metric(eth_name, 25)
-                    if wlan_info["state"] == "connected":
-                        set_interface_metric(wlan_name, 40)
-
-                # IP 交接清理: 有线 IP 变更后, 定向下线旧 IP 的残留门户会话
-                session_cleanup(eth_name, eth_info["ip"], settings)
-
-                if disconnect_wlan_on_wired and wired_healthy_cycles >= wired_stable_target:
-                    if wlan_info["state"] == "connected":
-                        log("INFO", "Wired connection is stable. Disconnecting WLAN to prioritize wired.")
-                        disconnect_wlan()
-
-                        time.sleep(1)
-                        rollback_probe_ok, rollback_msg = check_external_probe(detect_url, timeout=5)
-                        if not rollback_probe_ok:
-                            log("ERROR", "Post-disconnect probe failed (%s)! Instant rolling back WLAN..." % rollback_msg)
-                            connect_wlan(wlan_profile)
-                            wired_healthy_cycles = 0
-            else:
-                if wired_healthy_cycles > 0:
-                    log("WARN", "Wired connection down or degraded. Resetting stable cycles.")
-                wired_healthy_cycles = 0
-
-                # ----------------- 步骤 3: 调度与保活无线网络 -----------------
-                wlan_detail = get_wlan_detail()
-                curr_ssid = wlan_detail.get("ssid")
-
-                # 尊重用户手动连接的其他可用网络
-                if wlan_detail["connected"] and curr_ssid and curr_ssid != wlan_profile and not allow_override_other_ssid:
-                    other_ok, other_msg = check_external_probe(detect_url, timeout=6)
-                    if other_ok:
-                        log("INFO", "Connected to user alternative WiFi '%s' with internet. Respecting user connection." % curr_ssid)
-                        backoff = check_interval
-                        time.sleep(backoff)
-                        continue
-                    else:
-                        log("WARN", "Alternative WiFi '%s' has no internet. Falling back to '%s'..." % (
-                            curr_ssid, wlan_profile))
-
-                # 若未连接目标校园网，执行连接
-                if not wlan_detail["connected"] or curr_ssid != wlan_profile:
-                    # 进入条件是「WLAN 未连 i-NAU」，与有线是否真断无关，
-                    # 这里按实际状态区分原因，避免误导排查方向。
-                    if eth_info["state"] != "connected" or not eth_info.get("ip"):
-                        reason_msg = "有线链路确实断开"
-                    elif not wired_is_healthy:
-                        reason_msg = "有线在线但门户校验未通过 (ip=%s)" % eth_info.get("ip")
-                    elif not wlan_detail["connected"]:
-                        reason_msg = "WLAN 未连接（有线正常，此为无线补位）"
-                    else:
-                        reason_msg = "WLAN 当前连的是 '%s'，非目标 '%s'" % (curr_ssid, wlan_profile)
-                    log("WARN", "%s. Connecting to wireless profile '%s'..." % (reason_msg, wlan_profile))
-                    connect_wlan(wlan_profile)
-                    for _ in range(5):
-                        time.sleep(2)
-                        all_adapters = get_all_adapters()
-                        wlan_info = all_adapters.get(wlan_name, {"state": "disconnected", "ip": None, "gateway": None})
-                        if wlan_info["state"] == "connected" and wlan_info["ip"]:
-                            break
-
-                # 无线 IP 与门户登录保活
-                if wlan_info["state"] == "connected" and wlan_info["ip"]:
-                    wlan_ip = wlan_info["ip"]
-                    # 需求 4：WLAN 判活必须绑 WLAN 源 IP（本次修复的核心 bug）
-                    sess_state, sess, reason = check_portal_online(
-                        portal_ip, wlan_ip, bind_source=True, settings=settings)
-                    wlan_online = False
-
-                    if sess_state == SESSION_ACTIVE:
-                        probe_ok, probe_msg = check_external_probe(detect_url, source_ip=wlan_ip)
-                        if probe_ok:
-                            log("INFO", "WLAN OK (ip=%s)" % wlan_ip)
-                            wlan_online = True
-                            backoff = check_interval
-                        else:
-                            log("WARN", "WLAN portal online but probe failed: %s" % probe_msg)
-                    elif sess_state == NO_SESSION:
-                        log("WARN", "WLAN is UP (%s) but not logged in. Logging in..." % wlan_ip)
-                        ok, login_msg = portal_login(portal_ip, wlan_ip, settings, bind_source=True)
-                        if ok:
-                            log("INFO", "WLAN portal login success: %s" % login_msg)
-                            probe_ok, probe_msg = check_external_probe(detect_url, source_ip=wlan_ip)
-                            if probe_ok:
-                                wlan_online = True
-                            backoff = check_interval
-                        else:
-                            log("ERROR", "WLAN portal login failed: %s" % login_msg)
-                            backoff = min(backoff * 2, 300)
-                    else:
-                        # QUERY_ERROR：查询失败不等于掉线。只有外网探针也失败，
-                        # 才说明链路确实不通，此时主动尝试一次登录作为恢复手段。
-                        log("WARN", "WLAN portal query transient error: %s" % reason)
-                        probe_ok, _ = check_external_probe(detect_url, source_ip=wlan_ip, timeout=3)
-                        if not probe_ok:
-                            log("INFO", "External probe failed after portal error. Attempting login as recovery...")
-                            ok, login_msg = portal_login(portal_ip, wlan_ip, settings, bind_source=True)
-                            if ok:
-                                log("INFO", "Recovery portal login success: %s" % login_msg)
-                                backoff = check_interval
-
-                    # IP 交接清理: 无线 IP 变更后, 定向下线旧 IP 的残留门户会话
-                    if wlan_online:
-                        if manage_route_metric and not wired_is_healthy:
-                            set_interface_metric(eth_name, 80)
-                            set_interface_metric(wlan_name, 40)
-                        session_cleanup(wlan_name, wlan_ip, settings)
-
-                    # ----------------- 步骤 4: 无线 AP 智能优选 (打破粘连) -----------------
-                    if wlan_online and settings["ENABLE_AP_OPTIMIZE"]:
-                        wlan_status = get_wlan_detail()
-                        curr_sig = wlan_status["signal"]
-                        curr_bssid = wlan_status["bssid"]
-                        curr_ch = wlan_status["channel"]
-                        gw_ip = wlan_info.get("gateway")
-                        gw_rtt = measure_gateway_rtt(gw_ip)
-
-                        weak_thresh = settings["WEAK_SIGNAL_THRESHOLD"]
-                        high_rtt_thresh = settings["HIGH_RTT_THRESHOLD_MS"]
-
-                        is_degraded = (curr_sig > 0 and curr_sig <= weak_thresh) or (gw_rtt is not None and gw_rtt >= high_rtt_thresh)
-                        if is_degraded:
-                            wlan_degraded_cycles += 1
-                            log("WARN", "WLAN quality degraded (%d/%d): Signal=%s%% (ch%s), Gateway RTT=%sms" % (
-                                wlan_degraded_cycles, settings["DEBOUNCE_CYCLES"], curr_sig, curr_ch, gw_rtt))
-                        else:
-                            wlan_degraded_cycles = 0
-
-                        if wlan_degraded_cycles >= settings["DEBOUNCE_CYCLES"]:
-                            now = time.time()
-                            cooldown = settings["COOLDOWN_SECONDS"]
-                            max_daily = settings["MAX_DAILY_REASSOCIATIONS"]
-
-                            if (now - last_reassociate_time >= cooldown) and (daily_reassociate_count < max_daily):
-                                log("INFO", "Scanning AP topology for SSID '%s'..." % wlan_profile)
-                                candidates = scan_candidate_aps(wlan_profile)
-                                best_cand = candidates[0] if candidates else None
-
-                                if best_cand and (best_cand["signal"] >= curr_sig + settings["HYSTERESIS_MARGIN"]):
-                                    log("INFO", "AP Optimization triggered: current [%s] (ch%s, %s%%) -> better [%s] (ch%s, %s%%)" % (
-                                        curr_bssid, curr_ch, curr_sig,
-                                        best_cand['bssid'], best_cand['channel'], best_cand['signal']))
-                                    trigger_ap_reassociate(wlan_profile)
-                                    last_reassociate_time = now
-                                    daily_reassociate_count += 1
-                                    wlan_degraded_cycles = 0
-
-                                    # 重选后等待网络稳定并复核（复核与重登均绑新 WLAN 源 IP）
-                                    time.sleep(3)
-                                    new_adapters = get_all_adapters()
-                                    new_wlan_ip = (new_adapters.get(wlan_name) or {}).get("ip")
-                                    if new_wlan_ip:
-                                        p_state, _, _ = check_portal_online(
-                                            portal_ip, new_wlan_ip, bind_source=True, settings=settings)
-                                        if p_state != SESSION_ACTIVE:
-                                            log("INFO", "Portal session expired after AP re-association. Re-authenticating %s..." % new_wlan_ip)
-                                            portal_login(portal_ip, new_wlan_ip, settings, bind_source=True)
-                                        # AP 重选后立即做 IP 交接清理 (旧 IP 残留会话定向下线)
-                                        session_cleanup(wlan_name, new_wlan_ip, settings)
-                                    new_status = get_wlan_detail()
-                                    log("INFO", "AP Optimization finished: now on [%s] ch%s, Signal=%s%%, Rate=%s/%s Mbps" % (
-                                        new_status['bssid'], new_status['channel'], new_status['signal'],
-                                        new_status['rx_rate'], new_status['tx_rate']))
-                                else:
-                                    log("INFO", "Scan complete. No candidate meets hysteresis margin (+%s%%). Retaining current AP." % settings["HYSTERESIS_MARGIN"])
-                                    wlan_degraded_cycles = 0 # 重置计数，避免每个周期连续扫描
-                            else:
-                                log("DEBUG", "AP optimization triggered but cooldown is active or daily limit reached.")
-                else:
-                    log("WARN", "WLAN is associating, waiting for valid IPv4...")
-                    backoff = 5
-
+            healthy = controller.step(settings)
         except Exception as exc:
             log("ERROR", "Daemon main loop exception: %s" % exc)
-            backoff = min(max(backoff, check_interval) * 2, 300)
-
-        time.sleep(backoff)
+            healthy = False
+        time.sleep(controller.next_sleep_seconds(settings))
 
 if __name__ == "__main__":
     run_daemon()

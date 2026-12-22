@@ -31,6 +31,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import struct
 import subprocess
@@ -46,6 +47,7 @@ __all__ = [
     "DEFAULT_PORTAL_API",
     "DEFAULT_AC_IP",
     "DEFAULT_AC_NAME",
+    "DEFAULT_CAMPUS_DNS",
     "PortalError",
     "TransportError",
     "PortalRejected",
@@ -53,6 +55,8 @@ __all__ = [
     "open_url",
     "http_get",
     "http_post_form",
+    "resolve_host_via_dns",
+    "tcp_ping_probe",
     "parse_jsonp",
     "local_ip_for",
     "local_ipv6_for",
@@ -75,6 +79,7 @@ DEFAULT_PORTAL_IP = "10.255.252.12"
 DEFAULT_PORTAL_API = "http://10.255.252.12:803/eportal/portal/"
 DEFAULT_AC_IP = "10.255.255.22"
 DEFAULT_AC_NAME = "bras"
+DEFAULT_CAMPUS_DNS = ("172.17.188.22", "172.17.188.23")
 
 DEFAULT_TIMEOUT = 8
 USER_AGENT = "NAU-AutoLogin/3.0 (nau_core)"
@@ -140,6 +145,44 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _create_bound_socket(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    """创建绑定指定源 IP 的 TCP 套接字；Linux 下有权限时附加 SO_BINDTODEVICE 防弱主机串网卡。"""
+    host, port = address
+    err = None
+    bind_ifname = ""
+    if source_address and source_address[0] and sys.platform.startswith("linux"):
+        try:
+            bind_ifname = _linux_ifname_for_ipv4(source_address[0])
+        except Exception:
+            bind_ifname = ""
+    for res in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+        af, socktype, proto, _canonname, sa = res
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT and timeout is not None:
+                sock.settimeout(timeout)
+            if bind_ifname:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, 25, bind_ifname.encode("ascii") + b"\0")
+                except OSError:
+                    pass
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    if err is not None:
+        raise err
+    raise OSError("getaddrinfo returned an empty list")
+
+
 class _SourceBoundHTTPHandler(urllib.request.HTTPHandler):
     """把 HTTP 连接的源地址绑定到指定网卡 IP。"""
 
@@ -151,8 +194,10 @@ class _SourceBoundHTTPHandler(urllib.request.HTTPHandler):
         return self.do_open(self._make_connection, req)
 
     def _make_connection(self, host, timeout=None, **kwargs):
-        return http.client.HTTPConnection(host, timeout=timeout,
+        conn = http.client.HTTPConnection(host, timeout=timeout,
                                           source_address=(self._source_ip, 0))
+        conn._create_connection = _create_bound_socket
+        return conn
 
 
 class _SourceBoundHTTPSHandler(urllib.request.HTTPSHandler):
@@ -166,8 +211,10 @@ class _SourceBoundHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(self._make_connection, req)
 
     def _make_connection(self, host, timeout=None, **kwargs):
-        return http.client.HTTPSConnection(host, timeout=timeout,
+        conn = http.client.HTTPSConnection(host, timeout=timeout,
                                            source_address=(self._source_ip, 0), **kwargs)
+        conn._create_connection = _create_bound_socket
+        return conn
 
 
 def _describe_error(exc):
@@ -237,6 +284,171 @@ def http_post_form(url, fields, *, source_ip=None, timeout=DEFAULT_TIMEOUT, head
         req_headers.update(headers)
     return open_url(url, data=body, headers=req_headers,
                     source_ip=source_ip, timeout=timeout)
+
+
+def _encode_dns_name(hostname):
+    """把主机名编码为 RFC 1035 的 QNAME；非法名称返回空字节串。"""
+    text = str(hostname or "").strip().rstrip(".")
+    if not text:
+        return b""
+    try:
+        ascii_name = text.encode("idna").decode("ascii")
+    except (UnicodeError, ValueError):
+        return b""
+    labels = ascii_name.split(".")
+    if any(not label or len(label) > 63 for label in labels):
+        return b""
+    encoded = bytearray()
+    for label in labels:
+        raw = label.encode("ascii")
+        encoded.append(len(raw))
+        encoded.extend(raw)
+    encoded.append(0)
+    if len(encoded) > 255:
+        return b""
+    return bytes(encoded)
+
+
+def _decode_dns_name(packet, offset):
+    """安全解码 DNS 域名，返回 (名称, 下一个偏移)；畸形指针返回 (None, 0)。"""
+    labels = []
+    next_offset = None
+    jumps = 0
+    while True:
+        if offset >= len(packet):
+            return None, 0
+        length = packet[offset]
+        if length & 0xC0 == 0xC0:
+            if offset + 1 >= len(packet):
+                return None, 0
+            pointer = ((length & 0x3F) << 8) | packet[offset + 1]
+            if next_offset is None:
+                next_offset = offset + 2
+            jumps += 1
+            if jumps > 32 or pointer >= len(packet):
+                return None, 0
+            offset = pointer
+            continue
+        if length & 0xC0:
+            return None, 0
+        offset += 1
+        if length == 0:
+            return ".".join(labels), (next_offset if next_offset is not None else offset)
+        if length > 63 or offset + length > len(packet):
+            return None, 0
+        try:
+            labels.append(packet[offset:offset + length].decode("ascii"))
+        except UnicodeDecodeError:
+            return None, 0
+        offset += length
+
+
+def _parse_dns_a_response(packet, transaction_id):
+    """解析 DNS 响应，仅返回 TYPE=A、CLASS=IN、RDLENGTH=4 的记录。"""
+    if len(packet) < 12 or struct.unpack("!H", packet[:2])[0] != transaction_id:
+        return []
+    flags, qdcount, ancount, _nscount, _arcount = struct.unpack("!HHHHH", packet[2:12])
+    if (not flags & 0x8000 or flags & 0x0200 or (flags & 0x000F) != 0
+            or qdcount > 128 or ancount > 512):
+        return []
+
+    offset = 12
+    for _ in range(qdcount):
+        _name, offset = _decode_dns_name(packet, offset)
+        if _name is None or offset + 4 > len(packet):
+            return []
+        offset += 4
+
+    addresses = []
+    for _ in range(ancount):
+        _name, offset = _decode_dns_name(packet, offset)
+        if _name is None or offset + 10 > len(packet):
+            return []
+        rtype, rclass, _ttl, rdlength = struct.unpack("!HHIH", packet[offset:offset + 10])
+        offset += 10
+        end = offset + rdlength
+        if end > len(packet):
+            return []
+        if rtype == 1 and rclass == 1 and rdlength == 4:
+            address = socket.inet_ntoa(packet[offset:end])
+            if address and address not in addresses:
+                addresses.append(address)
+        offset = end
+    return addresses
+
+
+def resolve_host_via_dns(hostname, *, dns_servers=DEFAULT_CAMPUS_DNS,
+                         source_ip=None, timeout=1.5):
+    """绕过系统 DNS，直接向校内 DNS 查询 IPv4 A 记录；失败静默返回空列表。"""
+    target = str(hostname or "").strip()
+    if not target:
+        return []
+    try:
+        literal = ipaddress.ip_address(target)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        return [target] if literal.version == 4 else []
+
+    qname = _encode_dns_name(target)
+    if not qname:
+        return []
+    transaction_id = secrets.randbits(16)
+    query = struct.pack("!HHHHHH", transaction_id, 0x0100, 1, 0, 0, 0) + qname + struct.pack("!HH", 1, 1)
+
+    for server in dns_servers:
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(float(timeout))
+            if source_ip:
+                sock.bind((str(source_ip), 0))
+            sock.sendto(query, (str(server).strip(), 53))
+            packet, _peer = sock.recvfrom(65535)
+            addresses = _parse_dns_a_response(packet, transaction_id)
+            if addresses:
+                return addresses
+        except Exception:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    return []
+
+
+def tcp_ping_probe(targets=(("223.5.5.5", 53), ("119.29.29.29", 53)), *,
+                   source_ip=None, timeout=2.0):
+    """用纯 IP TCP 连接探测外网，避免再次依赖 DNS。"""
+    tried = []
+    for target in targets:
+        try:
+            host, port = target
+            host = str(host).strip()
+            port = int(port)
+            tried.append("%s:%d" % (host, port))
+        except (TypeError, ValueError):
+            continue
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(float(timeout))
+            if source_ip:
+                sock.bind((str(source_ip), 0))
+            sock.connect((host, port))
+            return True, "tcp probe ok: %s:%d" % (host, port)
+        except Exception:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    detail = ", ".join(tried) if tried else "无有效目标"
+    return False, "tcp probe unreachable: %s" % detail
 
 
 def parse_jsonp(text):
@@ -796,7 +1008,23 @@ def list_sessions(*, api_base=DEFAULT_PORTAL_API, account="", source_ip=None,
     }
     send = transport or http_get
     _status, body, _final = send(url, params=params, source_ip=source_ip, timeout=timeout)
-    data = _require_ok(parse_jsonp(body), "mac/find")
+    parsed = parse_jsonp(body)
+    try:
+        data = _require_ok(parsed, "mac/find")
+    except PortalRejected as exc:
+        if exc.result in (0, "0") and "为空" in str(exc.msg):
+            upper_account = (account or "").strip().upper()
+            if account and upper_account != account:
+                params["user_account"] = upper_account
+                _status, body, _final = send(url, params=params, source_ip=source_ip, timeout=timeout)
+                parsed = parse_jsonp(body)
+                if parsed.get("result") in (0, "0") and "为空" in str(parsed.get("msg") or parsed.get("message") or ""):
+                    return []
+                data = _require_ok(parsed, "mac/find")
+            else:
+                return []
+        else:
+            raise
 
     rows = data.get("list")
     if rows is None:

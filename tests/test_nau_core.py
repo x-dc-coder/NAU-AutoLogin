@@ -5,6 +5,8 @@
 """
 import json
 import os
+import socket
+import struct
 import sys
 
 import pytest
@@ -559,3 +561,162 @@ def test_check_tristate_mapping_offline_is_not_query_error():
         assert state != mod.QUERY_ERROR
     finally:
         mod.nau_core.is_online = orig
+
+
+# ---------------------------------------------------------------------------
+# 校内 DNS 与纯 IP TCP 探针
+# ---------------------------------------------------------------------------
+
+
+class _FakeDNSSocket:
+    def __init__(self, response):
+        self.response = response
+        self.sent = []
+        self.bound = None
+        self.timeout = None
+        self.closed = False
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def bind(self, address):
+        self.bound = address
+
+    def sendto(self, payload, address):
+        self.sent.append((payload, address))
+
+    def recvfrom(self, size):
+        if isinstance(self.response, Exception):
+            raise self.response
+        return self.response, ("172.17.188.22", 53)
+
+    def close(self):
+        self.closed = True
+
+
+def _dns_a_response(transaction_id, address="10.200.3.4", flags=0x8180):
+    header = struct.pack("!HHHHHH", transaction_id, flags, 1, 1, 0, 0)
+    qname = b"\x03cas\x03nau\x03edu\x00"
+    question = qname + struct.pack("!HH", 1, 1)
+    answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton(address)
+    return header + question + answer
+
+
+def test_resolve_host_via_dns_builds_query_and_parses_compressed_answer(monkeypatch):
+    import nau_core
+    sock = _FakeDNSSocket(b"placeholder")
+
+    def recvfrom(_size):
+        transaction_id = struct.unpack("!H", sock.sent[0][0][:2])[0]
+        return _dns_a_response(transaction_id), ("172.17.188.22", 53)
+
+    sock.recvfrom = recvfrom
+    monkeypatch.setattr(nau_core.socket, "socket", lambda family, kind: sock)
+
+    result = nau_core.resolve_host_via_dns(
+        "cas.nau.edu.cn", source_ip="10.200.3.8", timeout=0.25)
+
+    assert result == ["10.200.3.4"]
+    payload, destination = sock.sent[0]
+    transaction_id, flags, qdcount, ancount, nscount, arcount = struct.unpack("!HHHHHH", payload[:12])
+    assert flags == 0x0100 and qdcount == 1
+    assert ancount == nscount == arcount == 0
+    assert payload[12] == 3 and payload[13:16] == b"cas"
+    assert payload[-4:] == struct.pack("!HH", 1, 1)
+    assert destination == ("172.17.188.22", 53)
+    assert sock.bound == ("10.200.3.8", 0)
+    assert sock.timeout == 0.25
+    assert sock.closed is True
+
+
+def test_resolve_host_via_dns_rejects_wrong_transaction_and_malformed_packet(monkeypatch):
+    import nau_core
+    wrong_id = _FakeDNSSocket(_dns_a_response(0x1234))
+    monkeypatch.setattr(nau_core.socket, "socket", lambda _f, _t: wrong_id)
+    assert nau_core.resolve_host_via_dns("cas.nau.edu.cn", dns_servers=("1.1.1.1",)) == []
+    assert wrong_id.closed is True
+
+    # 答案域名指针指向自身，必须受跳转上限保护而不能死循环。
+    looping = _FakeDNSSocket(b"")
+
+    def malformed(_size):
+        transaction_id = struct.unpack("!H", looping.sent[0][0][:2])[0]
+        packet = (struct.pack("!HHHHHH", transaction_id, 0x8180, 0, 1, 0, 0)
+                  + b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 0, 4) + b"\x0a\x00\x00\x01")
+        return packet, ("1.1.1.1", 53)
+
+    looping.recvfrom = malformed
+    monkeypatch.setattr(nau_core.socket, "socket", lambda _f, _t: looping)
+    assert nau_core.resolve_host_via_dns("cas.nau.edu.cn", dns_servers=("1.1.1.1",)) == []
+    assert looping.closed is True
+
+
+def test_resolve_host_via_dns_literal_timeout_and_empty_result(monkeypatch):
+    import nau_core
+    monkeypatch.setattr(nau_core.socket, "socket",
+                        lambda _f, _t: pytest.fail("IPv4 字面量不得创建 socket"))
+    assert nau_core.resolve_host_via_dns("10.200.1.2") == ["10.200.1.2"]
+
+    timed_out = _FakeDNSSocket(socket.timeout("timeout"))
+    monkeypatch.setattr(nau_core.socket, "socket", lambda _f, _t: timed_out)
+    assert nau_core.resolve_host_via_dns("cas.nau.edu.cn") == []
+    assert timed_out.closed is True
+
+
+def test_resolve_host_via_dns_rejects_rcode_and_ipv6_literal(monkeypatch):
+    import nau_core
+    packet = bytearray(_dns_a_response(0x1234, flags=0x8183))
+    sock = _FakeDNSSocket(bytes(packet))
+    monkeypatch.setattr(nau_core.socket, "socket", lambda _f, _t: sock)
+    assert nau_core.resolve_host_via_dns(
+        "cas.nau.edu.cn", dns_servers=("1.1.1.1",)) == []
+
+    monkeypatch.setattr(nau_core.socket, "socket",
+                        lambda _f, _t: pytest.fail("IPv6 字面量不得创建 DNS socket"))
+    assert nau_core.resolve_host_via_dns("2001:db8::1") == []
+
+
+class _FakeTCPSocket:
+    def __init__(self, succeed=False):
+        self.succeed = succeed
+        self.bound = None
+        self.connected = None
+        self.closed = False
+
+    def settimeout(self, _timeout):
+        pass
+
+    def bind(self, address):
+        self.bound = address
+
+    def connect(self, address):
+        self.connected = address
+        if not self.succeed:
+            raise OSError("unreachable")
+
+    def close(self):
+        self.closed = True
+
+
+def test_tcp_ping_probe_success_binds_source_and_closes(monkeypatch):
+    import nau_core
+    sock = _FakeTCPSocket(succeed=True)
+    monkeypatch.setattr(nau_core.socket, "socket", lambda _f, _t: sock)
+    ok, reason = nau_core.tcp_ping_probe(
+        (("223.5.5.5", 53),), source_ip="10.200.3.8", timeout=0.5)
+    assert ok is True and "223.5.5.5:53" in reason
+    assert sock.bound == ("10.200.3.8", 0)
+    assert sock.connected == ("223.5.5.5", 53)
+    assert sock.closed is True
+
+
+def test_tcp_ping_probe_failure_tries_all_and_closes(monkeypatch):
+    import nau_core
+    sockets = [_FakeTCPSocket(), _FakeTCPSocket()]
+    created = iter(sockets)
+    monkeypatch.setattr(nau_core.socket, "socket", lambda _f, _t: next(created))
+    ok, reason = nau_core.tcp_ping_probe(
+        (("223.5.5.5", 53), ("119.29.29.29", 53)))
+    assert ok is False and "tcp probe unreachable" in reason
+    assert all(sock.closed for sock in sockets)
+    assert len([sock for sock in sockets if sock.connected]) == 2

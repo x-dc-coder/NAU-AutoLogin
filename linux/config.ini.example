@@ -67,9 +67,13 @@ backup_route_metric = 600
 degraded_route_metric = 700
 
 # 登录前随机退避上限（秒），单/双通道均生效；双机共用出口时错峰登录，退避后
-# 先用 204 探针复核，若另一台已登录则跳过认证，避免并发双登。推荐台式机 check_interval=30、
-# 树莓派 check_interval=60，并配置 login_jitter_seconds=5
-login_jitter_seconds = 0
+# 先用 204 探针复核，若另一台已登录则跳过认证，避免并发双登。推荐配置 3 秒，
+# 并让台式机 check_interval=30、树莓派 check_interval=60。
+login_jitter_seconds = 3
+
+# 主通道自动回切成功后，定向释放非 NAT 备通道（如 10.200.x.x 无线直连）的多余会话；
+# 192.168.x.x / 172.16-31.x 路由器 NAT 私网口绝不注销。
+release_backup_session_on_failback = true
 
 # 普通冷却与封禁指数退避（秒），分别受上限约束
 cooldown_seconds = 120

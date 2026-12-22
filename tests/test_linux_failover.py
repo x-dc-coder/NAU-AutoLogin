@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """Issue #2: 纯内存双通道状态机与源 IP 隔离测试，不访问真实网络。"""
+import ast
 import importlib.util
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -62,6 +64,7 @@ class FakeNetwork:
         self.calls = []
         self.routes = {}
         self.ipv6 = {}
+        self.logout_calls = []
         monkeypatch.setattr(mod, "_iface_ipv4", lambda iface: self.ips.get(iface))
         monkeypatch.setattr(mod, "probe_internet", self.probe)
         monkeypatch.setattr(mod, "portal_login_ex", self.login)
@@ -70,6 +73,11 @@ class FakeNetwork:
         monkeypatch.setattr(mod.nau_core, "local_ipv6_for", self.local_ipv6)
         monkeypatch.setattr(mod.nau_core, "local_ip_for",
                             lambda _ip: pytest.fail("双通道禁止使用默认路由 local_ip_for"))
+        monkeypatch.setattr(mod.nau_core, "logout", self.logout)
+
+    def logout(self, *args, **kwargs):
+        self.logout_calls.append((args, kwargs))
+        return True, "released"
 
     def probe(self, url, portal_ip, **kwargs):
         self.calls.append(("probe", kwargs.get("source_ip"), kwargs))
@@ -109,6 +117,45 @@ def test_primary_healthy_does_not_login_backup(mod, monkeypatch, capsys):
     assert controller.channels["backup"].state is mod.ChannelState.STANDBY
     assert not [call for call in net.calls if call[0] == "login"]
     assert "外网连通" in capsys.readouterr().out
+
+
+def test_nat_primary_portal_recovery_triggers_login_failback(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.ips["eth0"] = None
+    controller = net.make_controller(clock, failover=failover_policy(
+        mod, link_fail_threshold=1, wired_stable_cycles=2))
+    assert controller.run_once() is True
+    clock.advance(10)
+    net.ips["eth0"] = "192.168.2.20"
+    net.probes["10.0.0.3"] = (True, "204")
+
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    assert controller.channels["primary"].stable_cycles == 1
+    assert not [call for call in net.calls if call[0] == "login" and call[1] == "192.168.2.20"]
+    assert controller.run_once() is True
+    assert controller.active_role == "primary"
+    assert len([call for call in net.calls
+                if call[0] == "login" and call[1] == "192.168.2.20"]) == 1
+
+
+def test_nat_primary_portal_transport_error_does_not_count_as_recovery(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.ips["eth0"] = None
+    controller = net.make_controller(clock, failover=failover_policy(
+        mod, link_fail_threshold=1))
+    controller.run_once()
+    clock.advance(10)
+    net.ips["eth0"] = "192.168.2.20"
+    net.probes["10.0.0.3"] = (True, "204")
+    monkeypatch.setattr(mod.nau_core, "is_online",
+                        lambda *_a, **_kw: (_ for _ in ()).throw(
+                            mod.nau_core.TransportError("portal down")))
+    assert controller.run_once() is True
+    assert controller.channels["primary"].stable_cycles == 0
+    assert controller.active_role == "backup"
 
 
 def test_route_metrics_follow_switch_and_failback(mod, monkeypatch):
@@ -748,6 +795,138 @@ def test_strict_source_binds_same_iface_ipv6(mod, monkeypatch):
     assert seen == ["2001:db8::2"]
 
 
+def test_portal_login_ex_delayed_probe_confirms_ticket(mod, monkeypatch):
+    cfg = settings(mod)
+    monkeypatch.setattr(mod.nau_auth, "login", lambda *_a, **_kw: SimpleNamespace(
+        ok=True, msg="ticket", detail={"verified": False, "attempts": [{}]}))
+    sleeps = []
+    probes = []
+
+    def probe(_settings, ip, *, strict_source=False):
+        probes.append((ip, strict_source))
+        return True, "204"
+
+    monkeypatch.setattr(mod, "probe_internet_reason", probe)
+    monkeypatch.setattr(mod.nau_core, "is_online",
+                        lambda *_a, **_kw: pytest.fail("外网复核通过后无需再查门户"))
+    outcome = mod.portal_login_ex(cfg, "192.168.2.20", sleep_fn=sleeps.append)
+    assert outcome.ok is True and outcome.verified is True
+    assert sleeps == [1.5]
+    assert probes == [("192.168.2.20", True)]
+
+
+def test_portal_login_ex_delayed_portal_check_confirms_ticket(mod, monkeypatch):
+    cfg = settings(mod)
+    monkeypatch.setattr(mod.nau_auth, "login", lambda *_a, **_kw: SimpleNamespace(
+        ok=True, msg="ticket", detail={"verified": None, "attempts": [{}]}))
+    monkeypatch.setattr(mod, "probe_internet_reason", lambda *_a, **_kw: (False, "down"))
+    checks = []
+    monkeypatch.setattr(mod.nau_core, "is_online",
+                        lambda ip, **kw: checks.append((ip, kw)) or (True, None, "online"))
+    outcome = mod.portal_login_ex(cfg, "10.0.0.2", sleep_fn=lambda _d: None)
+    assert outcome.verified is True
+    assert checks[0][0] == "10.0.0.2" and checks[0][1]["source_ip"] == "10.0.0.2"
+
+
+def test_portal_login_ex_keeps_verified_false_after_failed_recheck(mod, monkeypatch):
+    cfg = settings(mod)
+    monkeypatch.setattr(mod.nau_auth, "login", lambda *_a, **_kw: SimpleNamespace(
+        ok=True, msg="ticket", detail={"verified": False, "attempts": [{}]}))
+    monkeypatch.setattr(mod, "probe_internet_reason", lambda *_a, **_kw: (False, "down"))
+    monkeypatch.setattr(mod.nau_core, "is_online", lambda *_a, **_kw: (False, None, "offline"))
+    outcome = mod.portal_login_ex(cfg, "10.0.0.2", sleep_fn=lambda _d: None)
+    assert outcome.ok is True and outcome.verified is False
+
+
+def test_portal_login_ex_verified_true_has_no_delay(mod, monkeypatch):
+    cfg = settings(mod)
+    monkeypatch.setattr(mod.nau_auth, "login", lambda *_a, **_kw: SimpleNamespace(
+        ok=True, msg="ticket", detail={"verified": True, "attempts": []}))
+    monkeypatch.setattr(mod, "probe_internet_reason",
+                        lambda *_a, **_kw: pytest.fail("已确认在线不得重复复核"))
+    outcome = mod.portal_login_ex(cfg, "10.0.0.2", sleep_fn=lambda _d: pytest.fail("不得等待"))
+    assert outcome.verified is True and outcome.skipped is True
+
+
+def test_single_channel_verified_false_is_login_failure(mod, monkeypatch, capsys):
+    cfg = settings(mod, failover=failover_policy(mod, enabled=False))
+    monkeypatch.setattr(mod, "detect_local_ip", lambda *_a, **_kw: "10.0.0.2")
+    monkeypatch.setattr(mod, "probe_internet_reason", lambda *_a, **_kw: (False, "down"))
+    monkeypatch.setattr(mod.nau_core, "is_online", lambda *_a, **_kw: (False, None, "offline"))
+    monkeypatch.setattr(mod, "portal_login_ex", lambda *_a: mod.LoginOutcome(
+        ok=True, verified=False, message="ticket not enabled"))
+    assert mod.run_cycle(cfg) is mod.CycleResult.LOGIN_FAIL
+    output = capsys.readouterr().out
+    assert "门户登录失败" in output and "门户登录成功" not in output
+
+
+def test_failover_quick_recheck_only_on_first_failure(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.online["10.0.0.2"] = True
+    controller = net.make_controller(clock)
+    assert controller.run_once() is False
+    assert controller.needs_quick_recheck is True
+    net.probes["10.0.0.2"] = (True, "204")
+    assert controller.run_once() is True
+    assert controller.needs_quick_recheck is False
+
+
+def test_failover_daemon_uses_quick_then_normal_interval(mod, monkeypatch):
+    cfg = settings(mod, failover=failover_policy(mod, check_interval=30))
+    calls = []
+
+    class FakeController:
+        def __init__(self, _settings):
+            self.needs_quick_recheck = True
+
+        def run_once(self):
+            calls.append("run")
+            self.needs_quick_recheck = len(calls) == 1
+            return False
+
+    sleeps = []
+
+    def sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) == 2:
+            raise RuntimeError("停止测试循环")
+
+    monkeypatch.setattr(mod, "FailoverController", FakeController)
+    monkeypatch.setattr(mod.time, "sleep", sleep)
+    with pytest.raises(RuntimeError, match="停止测试循环"):
+        mod.run_failover_daemon(cfg)
+    assert sleeps == [mod.MIN_CHECK_INTERVAL, 30]
+
+
+def test_primary_stable_releases_backup_session_once(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.probes["10.0.0.2"] = (True, "204")
+    controller = net.make_controller(clock)
+    assert controller.run_once() is True
+    assert controller.run_once() is True
+    assert controller.run_once() is True
+    assert len(net.logout_calls) == 1
+    assert controller._released_backup_ip == "10.0.0.3"
+    controller._activate(controller.channels["backup"])
+    assert controller._released_backup_ip is None
+
+
+def test_primary_stable_caches_backup_ip_even_without_mac(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.probes["10.0.0.2"] = (True, "204")
+    controller = net.make_controller(clock)
+    released = []
+    monkeypatch.setattr(controller, "_release_backup_session",
+                        lambda backup: released.append(backup.ip))
+    controller.run_once()
+    controller.run_once()
+    assert released == ["10.0.0.3"]
+    assert controller._released_backup_ip == "10.0.0.3"
+
+
 @pytest.mark.parametrize("virtual_ip", ["198.18.0.1", "100.64.0.7", "127.0.0.1", "169.254.1.1"])
 def test_refresh_ips_rejects_virtual_addresses(mod, monkeypatch, virtual_ip):
     clock = Clock()
@@ -814,3 +993,120 @@ def test_local_ipv6_for_skips_non_global_scope(monkeypatch):
     monkeypatch.setattr(nau_core, "local_ip_for",
                         lambda _ip: pytest.fail("已知本机 IPv4 不应回退默认路由"))
     assert nau_core.local_ipv6_for("10.0.0.2") == ""
+
+
+def test_route_metric_is_applied_before_backup_probe(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.ips["eth0"] = None
+    net.probes["10.0.0.3"] = (True, "204")
+    events = []
+    controller = mod.FailoverController(
+        settings(mod, failover=failover_policy(mod, link_fail_threshold=1,
+                                               manage_route_metric=True)),
+        now_fn=clock,
+        route_fn=lambda *args, **kwargs: events.append(("route", args, kwargs)))
+    original_attempt = controller._attempt
+
+    def recorded_attempt(channel, allow_login):
+        events.append(("attempt", channel.role))
+        return original_attempt(channel, allow_login)
+
+    monkeypatch.setattr(controller, "_attempt", recorded_attempt)
+    assert controller.run_once() is True
+    route_index = next(index for index, event in enumerate(events) if event[0] == "route")
+    backup_attempt_index = next(
+        index for index, event in enumerate(events)
+        if event[0] == "attempt" and event[1] == "backup")
+    assert route_index < backup_attempt_index
+    assert len([event for event in events if event[0] == "route"]) == 1
+
+
+def test_failed_trial_restores_previous_active_route(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.online["10.0.0.2"] = True
+    net.probes["10.0.0.3"] = (False, "down")
+    net.outcomes["10.0.0.3"] = mod.LoginOutcome(
+        ok=False, verified=False, message="auth failed")
+    route_calls = []
+    controller = mod.FailoverController(
+        settings(mod, failover=failover_policy(
+            mod, fail_threshold=1, auth_fail_threshold=1,
+            manage_route_metric=True)),
+        now_fn=clock,
+        route_fn=lambda *args, **kwargs: route_calls.append((args, kwargs)))
+    assert controller.run_once() is False
+    assert route_calls == [
+        (("wlan0", "eth0"), {"active_metric": 600, "standby_metric": 700}),
+        (("eth0", "wlan0"), {"active_metric": 100, "standby_metric": 700}),
+    ]
+
+
+def test_auto_failback_releases_non_nat_backup_session(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.ips["eth0"] = None
+    net.probes["10.0.0.3"] = (True, "204")
+    controller = net.make_controller(
+        clock, failover=failover_policy(mod, link_fail_threshold=1,
+                                        wired_stable_cycles=2, auto_failback=True))
+    assert controller.run_once() is True
+    clock.advance(10)
+    net.ips["eth0"] = "10.0.0.2"
+    net.probes["10.0.0.2"] = (True, "204")
+    net.probes["10.0.0.3"] = (True, "204")
+    logout_calls = []
+    monkeypatch.setattr(mod.nau_core, "mac_for_ip", lambda ip: "aabbccddeeff")
+    monkeypatch.setattr(mod.nau_core, "logout",
+                        lambda *args, **kwargs: logout_calls.append((args, kwargs)) or (True, "ok"))
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    assert controller.run_once() is True
+    assert controller.active_role == "primary"
+    assert logout_calls == [(("10.0.0.3", "aabbccddeeff"), {
+        "api_base": controller.settings.portal_api,
+        "account": "test", "verify": False,
+    })]
+
+
+def test_auto_failback_never_releases_nat_backup_session(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.ips["eth0"] = None
+    net.ips["wlan0"] = "192.168.2.3"
+    net.probes["192.168.2.3"] = (True, "204")
+    controller = net.make_controller(
+        clock, failover=failover_policy(mod, link_fail_threshold=1,
+                                        wired_stable_cycles=1, auto_failback=True))
+    assert controller.run_once() is True
+    clock.advance(10)
+    net.ips["eth0"] = "10.0.0.2"
+    net.probes["10.0.0.2"] = (True, "204")
+    monkeypatch.setattr(mod.nau_core, "mac_for_ip",
+                        lambda _ip: pytest.fail("NAT 备通道不得查询 MAC 或注销"))
+    monkeypatch.setattr(mod.nau_core, "logout",
+                        lambda *_a, **_kw: pytest.fail("NAT 备通道不得注销"))
+    assert controller.run_once() is True
+    assert controller.active_role == "primary"
+
+
+def test_release_backup_session_config_default_and_override(mod, monkeypatch, tmp_path):
+    _clear_failover_env(mod, monkeypatch)
+    path = tmp_path / "config.ini"
+    base = """[portal]
+iface = eth0
+[failover]
+enabled = true
+backup_iface = wlan0
+"""
+    path.write_text(base, encoding="utf-8")
+    assert mod.load_settings(path).failover.release_backup_session_on_failback is True
+    path.write_text(base + "release_backup_session_on_failback = false\n", encoding="utf-8")
+    assert mod.load_settings(path).failover.release_backup_session_on_failback is False
+
+
+def test_linux_source_remains_python38_compatible():
+    source = (ROOT / "linux" / "nau_keepalive.py").read_text(encoding="utf-8")
+    ast.parse(source, feature_version=(3, 8))
+    assert "_DATACLASS_SLOTS" in source

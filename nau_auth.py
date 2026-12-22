@@ -31,9 +31,11 @@ import ipaddress
 import os
 import random
 import re
+import socket
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from io import BytesIO
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 # ---------------------------------------------------------------------------
 # 默认端点（2026-12 现状，非敏感，可内置）
@@ -293,6 +295,68 @@ def build_session(cfg=None, source_ip=None, session_factory=None, verbose=False)
         print("[*] 未绑定源 IP，由内核选路")
 
     return session
+
+
+@contextmanager
+def _campus_dns_fallback(cas_host, source_ip=None):
+    """CAS 域名系统解析失败时，仅对该域名透明回退到校内 DNS。"""
+    original_getaddrinfo = socket.getaddrinfo
+    target_host = str(cas_host or "").strip().rstrip(".").lower()
+    if not target_host:
+        yield
+        return
+
+    def fallback_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        requested_host = host.decode("ascii", "replace") if isinstance(host, bytes) else str(host)
+        try:
+            return original_getaddrinfo(host, port, family, type, proto, flags)
+        except socket.gaierror:
+            if requested_host.strip().rstrip(".").lower() != target_host:
+                raise
+            if family not in (0, getattr(socket, "AF_UNSPEC", 0), socket.AF_INET):
+                raise
+            safe_port = None
+            if port is None or port == "":
+                safe_port = 0
+            elif isinstance(port, int):
+                safe_port = port
+            elif isinstance(port, bytes):
+                service = port.decode("ascii", "replace").lower()
+                if service.isdigit():
+                    safe_port = int(service)
+                elif service in ("https", "http"):
+                    safe_port = 443 if service == "https" else 80
+            elif isinstance(port, str):
+                service = port.strip().lower()
+                if service.isdigit():
+                    safe_port = int(service)
+                elif service in ("https", "http"):
+                    safe_port = 443 if service == "https" else 80
+            if safe_port is None:
+                try:
+                    safe_port = socket.getservbyname(
+                        port.decode("ascii") if isinstance(port, bytes) else str(port))
+                except (OSError, UnicodeError, TypeError):
+                    safe_port = None
+            if safe_port is None:
+                raise
+            try:
+                from nau_core import resolve_host_via_dns
+                addresses = resolve_host_via_dns(target_host, source_ip=source_ip)
+            except Exception:
+                addresses = []
+            if not addresses:
+                raise
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, safe_port))
+                for ip in addresses
+            ]
+
+    socket.getaddrinfo = fallback_getaddrinfo
+    try:
+        yield
+    finally:
+        socket.getaddrinfo = original_getaddrinfo
 
 
 # ---------------------------------------------------------------------------
@@ -605,11 +669,12 @@ def _fetch_login_form(session, login_url):
       execution / salt / lt / url / html / error
     """
     page = {"status": "error", "execution": "", "salt": "", "lt": "",
-            "url": "", "html": "", "error": ""}
+            "url": "", "html": "", "error": "", "transport_error": False}
 
     try:
         resp = session.get(login_url, timeout=20)
     except Exception as exc:
+        page["transport_error"] = True
         page["error"] = "打开 CAS 登录页失败: %s" % exc
         return page
 
@@ -690,6 +755,28 @@ def _login_impl(cfg, source_ip=None, verbose=False, session_factory=None):
     except Exception as exc:
         return AuthResult(False, "创建 HTTP 会话失败: %s" % exc, detail)
 
+    try:
+        dns_context = nullcontext()
+        if session_factory is None:
+            cas_host = urlsplit(cfg.cas_base).hostname or ""
+            dns_context = _campus_dns_fallback(cas_host, source_ip=source_ip)
+        with dns_context:
+            return _login_with_session(cfg, session, detail,
+                                       source_ip=source_ip, local_ip=local_ip,
+                                       verbose=verbose)
+    finally:
+        close_fn = getattr(session, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+
+def _login_with_session(cfg, session, detail, source_ip=None, local_ip=None,
+                        verbose=False):
+    """持有已创建 session 完成认证；由 _login_impl 保证最终关闭。"""
+
     # 家用路由器 NAT 下，门户只认真实 WAN IP；必须用绑定本机私网地址的
     # session 读取回显，不能拿 WAN 地址当本机源地址去 bind。
     state_ip = local_ip
@@ -722,6 +809,7 @@ def _login_impl(cfg, source_ip=None, verbose=False, session_factory=None):
 
     # ---- 首轮探测：只用于判断"是否已持票"，不能当作循环里那次表单 ----
     first_page = _fetch_login_form(session, login_url)
+    consecutive_transport_errors = 1 if first_page.get("transport_error") else 0
     if first_page["status"] == "ticketed":
         if verbose:
             print("[+] CAS 已有票据，直接授权 ->", first_page["url"][:120])
@@ -769,8 +857,14 @@ def _login_impl(cfg, source_ip=None, verbose=False, session_factory=None):
         if page["status"] != "form":
             attempt_info["reason"] = page["error"] or "登录页解析失败"
             detail["attempts"].append(attempt_info)
+            if page.get("transport_error"):
+                consecutive_transport_errors += 1
+                if consecutive_transport_errors >= 2:
+                    detail["error_kind"] = "transport"
             if verbose:
                 print("  尝试 %d: %s" % (attempt, attempt_info["reason"]))
+            if detail.get("error_kind") == "transport":
+                break
             continue
 
         execution = page["execution"]
@@ -784,8 +878,12 @@ def _login_impl(cfg, source_ip=None, verbose=False, session_factory=None):
         except Exception as exc:
             attempt_info["reason"] = "验证码获取失败: %s" % exc
             detail["attempts"].append(attempt_info)
+            consecutive_transport_errors += 1
             if verbose:
                 print("  尝试 %d: %s" % (attempt, attempt_info["reason"]))
+            if consecutive_transport_errors >= 2:
+                detail["error_kind"] = "transport"
+                break
             continue
 
         # c) OCR 识别（双路取较长结果）
@@ -839,10 +937,15 @@ def _login_impl(cfg, source_ip=None, verbose=False, session_factory=None):
         except Exception as exc:
             attempt_info["reason"] = "提交失败: %s" % exc
             detail["attempts"].append(attempt_info)
+            consecutive_transport_errors += 1
             if verbose:
                 print("  尝试 %d: %s" % (attempt, attempt_info["reason"]))
+            if consecutive_transport_errors >= 2:
+                detail["error_kind"] = "transport"
+                break
             continue
 
+        consecutive_transport_errors = 0
         final_url = _current_url(post_resp)
         detail["final_url"] = final_url
 
@@ -890,11 +993,30 @@ def _login_impl(cfg, source_ip=None, verbose=False, session_factory=None):
         if verbose:
             print("  [-] 尝试 %d 失败: %s" % (attempt, attempt_info["reason"]))
 
+        fatal_auth_markers = (
+            "密码错误", "密码不正确", "用户名或密码", "账号或密码",
+            "锁定", "冻结", "禁用", "停用",
+        )
+        if "验证码" not in error_text and any(marker in error_text for marker in fatal_auth_markers):
+            detail["error_kind"] = "auth_rejected"
+            break
+
     if precheck_note:
         detail["precheck_error"] = precheck_note
 
     last_reason = detail["attempts"][-1]["reason"] if detail["attempts"] else (
         precheck_note or "未知")
+    tried_count = len(detail["attempts"]) or 1
+    if detail.get("error_kind") == "transport":
+        return AuthResult(
+            False,
+            "网络传输不可达，尝试 %d 次后快速中止（最后一次原因：%s）" % (tried_count, last_reason),
+            detail)
+    if detail.get("error_kind") == "auth_rejected":
+        return AuthResult(
+            False,
+            "认证被服务端拒绝，尝试 %d 次后立即中止（原因：%s）" % (tried_count, last_reason),
+            detail)
     return AuthResult(
         False,
         "验证码重试 %d 次仍未通过（最后一次原因：%s）" % (retry_limit, last_reason),

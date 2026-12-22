@@ -154,6 +154,7 @@ class FailoverSettings:
     backup_route_metric: int = 600
     degraded_route_metric: int = 700
     login_jitter_seconds: float = 0.0
+    release_backup_session_on_failback: bool = True
 
 
 @dataclass(frozen=True, **_DATACLASS_SLOTS)
@@ -333,6 +334,8 @@ def _load_failover_settings(cfg, iface, use_proxy, check_interval):
         backup_route_metric=number("backup_route_metric", 600),
         degraded_route_metric=number("degraded_route_metric", 700),
         login_jitter_seconds=seconds("login_jitter_seconds", 0),
+        release_backup_session_on_failback=_parse_bool(
+            raw("release_backup_session_on_failback", "true"), True),
     )
     for key in ("disconnect_wlan_when_wired_healthy", "allow_override_other_ssid"):
         if cfg.has_option("failover", key):
@@ -569,7 +572,7 @@ def build_auth_config(settings, portal_ip=None):
     )
 
 
-def portal_login_ex(settings, local_ip):
+def portal_login_ex(settings, local_ip, *, sleep_fn=None):
     """结构化登录入口；所有认证与配置异常均转为 LoginOutcome。"""
     def failed(message):
         return LoginOutcome(ok=False, message=message)
@@ -594,6 +597,31 @@ def portal_login_ex(settings, local_ip):
     verify_reason = str(detail.get("verify_reason", "") or "")
     attempts = detail.get("attempts") or []
     if ok:
+        if verified is not True:
+            (sleep_fn or time.sleep)(1.5)
+            verify_reason = ""
+            try:
+                probe_ok, probe_reason = probe_internet_reason(
+                    settings, local_ip, strict_source=True)
+                if probe_ok:
+                    verified = True
+                    verify_reason = f"延迟绑源外网复核通过 ({probe_reason})"
+                else:
+                    verify_reason = f"延迟绑源外网复核未通过 ({probe_reason})"
+            except Exception as exc:
+                verify_reason = f"延迟绑源外网复核异常 ({exc})"
+            if verified is not True and nau_core is not None:
+                try:
+                    portal_ok, _row, portal_reason = nau_core.is_online(
+                        local_ip, api_base=settings.portal_api, source_ip=local_ip)
+                    if portal_ok:
+                        verified = True
+                        verify_reason = f"延迟门户复核通过 ({portal_reason})"
+                    else:
+                        verify_reason += f"; 门户仍未在线 ({portal_reason})"
+                except Exception as exc:
+                    verify_reason += f"; 延迟门户复核异常 ({exc})"
+            verified = verified is True
         if verified is True:
             message = f"{msg}; 门户 online_list 已确认在线"
         elif verified is False:
@@ -737,13 +765,14 @@ class Channel:
     cooldown_until: float = 0.0
     ban_until: float = 0.0
     stable_cycles: int = 0
+    portal_reachable: bool = False
 
 
 class FailoverController:
     """纯内存双通道控制器；不读写 HOME 状态文件。"""
 
     LOGIN_WINDOW_SECONDS = 600
-    MAX_LOGINS_PER_WINDOW = 5
+    MAX_LOGINS_PER_WINDOW = 4
 
     def __init__(self, settings, now_fn=time.monotonic, route_fn=apply_route_metrics,
                  sleep_fn=time.sleep, random_fn=random.uniform):
@@ -761,6 +790,9 @@ class FailoverController:
             "backup": Channel("backup", self.policy.backup_iface),
         }
         self.active_role = "primary"
+        self._applied_route_signature = None
+        self._released_backup_ip = None
+        self.needs_quick_recheck = False
 
     def _refresh_ips(self):
         for channel in self.channels.values():
@@ -804,22 +836,77 @@ class FailoverController:
             log("WARN", f"通道 {channel.iface} 进入冷却，退避 {delay}s (连续 {channel.cooldown_streak} 次)")
         channel.stable_cycles = 0
 
+    def _ensure_route_metrics(self, target_channel):
+        """在探测/登录目标通道前先切路由；签名相同则零重复调用。"""
+        if not self.policy.manage_route_metric or self.route_fn is None:
+            return
+        standby = self.channels["backup" if target_channel.role == "primary" else "primary"]
+        active_metric = (self.policy.primary_route_metric
+                         if target_channel.role == "primary"
+                         else self.policy.backup_route_metric)
+        signature = (target_channel.iface, standby.iface,
+                     active_metric, self.policy.degraded_route_metric)
+        if signature == self._applied_route_signature:
+            return
+        try:
+            result = self.route_fn(
+                target_channel.iface, standby.iface,
+                active_metric=active_metric,
+                standby_metric=self.policy.degraded_route_metric)
+        except Exception as exc:
+            log("WARN", f"预应用路由 metric 异常，继续使用源 IP 绑定通道: {exc}")
+            return
+        if result is not False:
+            self._applied_route_signature = signature
+
+    def _restore_active_route(self):
+        """试切换失败时恢复原活跃通道路由；原通道无 IP 时仅使签名失效。"""
+        active = self.channels[self.active_role]
+        if active.ip:
+            self._ensure_route_metrics(active)
+        else:
+            self._applied_route_signature = None
+
+    def _release_backup_session(self, backup):
+        """主通道回切成功后，定向释放非 NAT 备通道直连会话。"""
+        if not self.policy.release_backup_session_on_failback or nau_core is None:
+            return
+        if not backup.ip or nau_core._is_nat_private_ip(backup.ip):
+            return
+        try:
+            mac = nau_core.mac_for_ip(backup.ip)
+            if not mac:
+                log("WARN", f"备通道 {backup.ip} 无 MAC，跳过会话释放")
+                return
+            ok, message = nau_core.logout(
+                backup.ip, mac, api_base=self.settings.portal_api,
+                account=self.settings.username, verify=False)
+            if ok:
+                log("INFO", f"已定向释放备通道会话 {backup.ip}: {message}")
+            elif "Radius注销失败" in str(message):
+                log("INFO", f"备通道 {backup.ip} 门户无活跃会话，无需释放")
+            else:
+                log("WARN", f"备通道会话 {backup.ip} 释放未确认: {message}")
+        except Exception as exc:
+            log("WARN", f"释放备通道会话异常（不影响回切）: {exc}")
+
+    def _release_backup_session_once(self, backup):
+        if not backup.ip or backup.ip == self._released_backup_ip or nau_core is None:
+            return
+        if nau_core._is_nat_private_ip(backup.ip):
+            return
+        self._released_backup_ip = backup.ip
+        self._release_backup_session(backup)
+
     def _activate(self, channel):
+        self._ensure_route_metrics(channel)
         channel.state = ChannelState.ACTIVE
         channel.fail_streak = channel.link_fail_streak = channel.auth_fail_streak = 0
         channel.cooldown_streak = channel.ban_streak = 0
         channel.cooldown_until = channel.ban_until = 0.0
         self.active_role = channel.role
-        if self.policy.manage_route_metric and self.route_fn is not None:
-            standby = self.channels["backup" if channel.role == "primary" else "primary"]
-            active_metric = (self.policy.primary_route_metric if channel.role == "primary"
-                             else self.policy.backup_route_metric)
-            try:
-                self.route_fn(channel.iface, standby.iface,
-                              active_metric=active_metric,
-                              standby_metric=self.policy.degraded_route_metric)
-            except Exception as exc:
-                log("WARN", f"应用路由 metric 异常，继续使用源 IP 绑定通道: {exc}")
+        if channel.role == "backup":
+            self._released_backup_ip = None
         log("INFO", f"当前通道切换为 {channel.role}={channel.iface} (ip={channel.ip})")
 
     def _switch_from_active(self, banned=False):
@@ -829,11 +916,13 @@ class FailoverController:
         if candidate is None:
             log("ERROR", f"无可用备用通道，保留 active_role={self.active_role}")
             return False
+        self._ensure_route_metrics(candidate)
         event, _reason = self._attempt(candidate, allow_login=True)
         if event in ("ONLINE_OK", "LOGIN_OK"):
             self._activate(candidate)
             return True
         self._enter_cooldown(candidate, banned=event == "LOGIN_BANNED")
+        self._restore_active_route()
         return False
 
     def _check_route(self, channel):
@@ -861,6 +950,7 @@ class FailoverController:
         """返回观测类别与原因；只有 PROBING/ACTIVE 允许执行 CAS 登录。"""
         if not channel.ip:
             return "LINK_DOWN", "无有效物理 IPv4"
+        channel.portal_reachable = False
         self._check_route(channel)
         ok, reason = probe_internet_reason(
             self.settings, channel.ip, strict_source=True)
@@ -877,8 +967,15 @@ class FailoverController:
                 portal_online, _row, check_reason = nau_core.is_online(
                     channel.ip, api_base=self.settings.portal_api, source_ip=channel.ip)
             except Exception as exc:
+                if nau_core._is_nat_private_ip(channel.ip):
+                    channel.fail_streak += 1
+                    channel.link_fail_streak = channel.auth_fail_streak = 0
+                    log("WARN", f"PORTAL_UNREACHABLE 路由器上游不可达: {channel.iface} 门户查询失败 [{exc}]，"
+                                f"跳过无效登录；失败 {channel.fail_streak}/{self.policy.fail_threshold}")
+                    return "UPSTREAM_DEGRADED", str(exc)
                 log("WARN", f"门户复核查询失败 [{exc}]，按疑似掉线处理")
             else:
+                channel.portal_reachable = True
                 if portal_online:
                     channel.fail_streak += 1
                     channel.link_fail_streak = channel.auth_fail_streak = 0
@@ -909,6 +1006,7 @@ class FailoverController:
         return "AUTH_FAIL", outcome.message
 
     def run_once(self):
+        self.needs_quick_recheck = False
         self.now = float(self.now_fn())
         self._refresh_ips()
         active = self.channels[self.active_role]
@@ -917,11 +1015,13 @@ class FailoverController:
         if active.state in (ChannelState.COOLDOWN, ChannelState.BANNED):
             candidate = self._candidate()
             if candidate is not None:
+                self._ensure_route_metrics(candidate)
                 event, _reason = self._attempt(candidate, allow_login=True)
                 if event in ("ONLINE_OK", "LOGIN_OK"):
                     self._activate(candidate)
                     return True
                 self._enter_cooldown(candidate, banned=event == "LOGIN_BANNED")
+                self._restore_active_route()
             return False
         if was_waiting and active.state is ChannelState.STANDBY:
             active.state = ChannelState.PROBING
@@ -931,20 +1031,27 @@ class FailoverController:
         self._expire(primary)
         if self.active_role == "backup" and primary.state is ChannelState.STANDBY and primary.ip:
             event, _reason = self._attempt(primary, allow_login=False)
-            if event == "ONLINE_OK":
+            portal_recovered = (event == "NEED_LOGIN" and primary.portal_reachable
+                                and nau_core is not None
+                                and nau_core._is_nat_private_ip(primary.ip))
+            if event == "ONLINE_OK" or portal_recovered:
                 primary.stable_cycles += 1
                 if self.policy.auto_failback:
                     if primary.stable_cycles < self.policy.wired_stable_cycles:
                         log("INFO", f"主通道健康防抖 {primary.stable_cycles}/"
                                     f"{self.policy.wired_stable_cycles}，保持备通道 ACTIVE")
                     else:
+                        self._ensure_route_metrics(primary)
                         event, _reason = self._attempt(primary, allow_login=True)
                         if event in ("ONLINE_OK", "LOGIN_OK"):
                             self._activate(primary)
-                            self.channels["backup"].state = ChannelState.STANDBY
-                            self.channels["backup"].stable_cycles = 0
+                            backup = self.channels["backup"]
+                            backup.state = ChannelState.STANDBY
+                            backup.stable_cycles = 0
+                            self._release_backup_session_once(backup)
                             return True
                         self._enter_cooldown(primary, banned=event == "LOGIN_BANNED")
+                        self._restore_active_route()
                         log("WARN", "主通道试切换失败，备通道保持 ACTIVE")
                 else:
                     primary.stable_cycles = 0
@@ -959,15 +1066,19 @@ class FailoverController:
             else:
                 active.cooldown_streak = active.ban_streak = 0
                 active.cooldown_until = active.ban_until = 0.0
+            if active.role == "primary" and active.state is ChannelState.ACTIVE:
+                self._release_backup_session_once(self.channels["backup"])
             return True
         if event == "LINK_DOWN":
             active.link_fail_streak += 1
             if active.link_fail_streak < self.policy.link_fail_threshold:
+                self.needs_quick_recheck = active.link_fail_streak == 1
                 log("WARN", f"LINK_DOWN {active.iface} 断链 {active.link_fail_streak}/"
                             f"{self.policy.link_fail_threshold}，保持当前通道")
                 return False
         elif event == "UPSTREAM_DEGRADED":
             if active.fail_streak < self.policy.fail_threshold:
+                self.needs_quick_recheck = active.fail_streak == 1
                 return False
         elif event == "AUTH_FAIL":
             return False
@@ -995,7 +1106,7 @@ def run_failover_daemon(settings):
         except Exception as exc:
             log("ERROR", f"双通道周期异常: {exc!r}")
             healthy = False
-        time.sleep(interval if healthy else MIN_CHECK_INTERVAL)
+        time.sleep(MIN_CHECK_INTERVAL if controller.needs_quick_recheck else interval)
 
 
 # ==================== 守护主循环 ====================
@@ -1040,7 +1151,7 @@ def run_cycle(settings):
     log("WARN", f"外网探测失败 [{reason}] (ip={local_ip}), 门户确认不在线, 尝试门户登录...")
     outcome = _login_with_jitter(settings, local_ip)
     login_ok, login_msg, already = outcome.ok, outcome.message, outcome.skipped
-    if not login_ok:
+    if not login_ok or outcome.verified is False:
         log("ERROR", f"门户登录失败: {login_msg}")
         return CycleResult.LOGIN_FAIL
     if already:

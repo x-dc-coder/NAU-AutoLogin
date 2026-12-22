@@ -422,3 +422,237 @@ def test_nat_login_falls_back_to_private_state_when_wan_probe_fails(monkeypatch)
     assert '|192.168.2.20||' in _state_from_login_url(fake.post_urls[0])
     assert result.detail['state_ip'] == '192.168.2.20'
     assert fake.retry_url == ''
+
+
+# ---------------------------------------------------------------------------
+# Session 生命周期、校内 DNS 回退与快速失败
+# ---------------------------------------------------------------------------
+
+
+class _CloseTrackingSession(FakeCasSession):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.close_calls = 0
+
+    def close(self):
+        self.close_calls += 1
+
+
+def _patch_login_environment(monkeypatch):
+    nau_auth = _patch_auth_deps(monkeypatch)
+    monkeypatch.setattr(nau_auth, '_local_ipv6_for', lambda _ip: '', raising=False)
+    monkeypatch.setattr(nau_auth, '_is_online', lambda *args, **kwargs: (True, 'ok'))
+    return nau_auth
+
+
+@pytest.mark.parametrize('mode', ['success', 'failure', 'exception'])
+def test_login_always_closes_session(monkeypatch, mode):
+    nau_auth = _patch_login_environment(monkeypatch)
+    fake = _CloseTrackingSession(succeed_on_attempt=1 if mode == 'success' else 99)
+    cfg = nau_auth.AuthConfig(username='u', password='p', max_captcha_retry=1)
+
+    if mode == 'exception':
+        def boom(*_args, **_kwargs):
+            raise RuntimeError('unexpected login failure')
+        monkeypatch.setattr(nau_auth, '_fetch_login_form', boom)
+
+    result = nau_auth.login(cfg, source_ip='10.0.0.9', session_factory=lambda: fake)
+
+    assert fake.close_calls == 1
+    assert result.ok is (mode == 'success')
+
+
+def test_campus_dns_fallback_only_rewrites_cas_host(monkeypatch):
+    import socket
+    import nau_auth
+    import nau_core
+
+    original = socket.getaddrinfo
+    resolved = []
+
+    def system_lookup(host, *_args):
+        if host == 'cas.nau.edu.cn':
+            raise socket.gaierror(-2, 'system DNS failed')
+        if host == 'other.nau.edu.cn':
+            raise socket.gaierror(-2, 'other host must not use campus fallback')
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('127.0.0.1', 80))]
+
+    def campus_lookup(host, *, source_ip=None):
+        resolved.append((host, source_ip))
+        return ['10.200.3.4', '10.200.3.5']
+
+    monkeypatch.setattr(socket, 'getaddrinfo', system_lookup)
+    monkeypatch.setattr(nau_core, 'resolve_host_via_dns', campus_lookup)
+
+    with nau_auth._campus_dns_fallback('CAS.NAU.EDU.CN', source_ip='10.200.3.8'):
+        rows = socket.getaddrinfo('cas.nau.edu.cn', 443, socket.AF_INET, socket.SOCK_STREAM)
+        assert rows == [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('10.200.3.4', 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', ('10.200.3.5', 443)),
+        ]
+        assert socket.getaddrinfo('example.test', 80)[0][4] == ('127.0.0.1', 80)
+        with pytest.raises(socket.gaierror):
+            socket.getaddrinfo('other.nau.edu.cn', 443)
+
+    assert resolved == [('cas.nau.edu.cn', '10.200.3.8')]
+    assert socket.getaddrinfo is system_lookup
+
+
+@pytest.mark.parametrize('port,expected', [
+    (None, 0), ('', 0), (443, 443), ('443', 443), (b'443', 443),
+    ('https', 443), (b'https', 443), ('http', 80), (b'http', 80),
+])
+def test_campus_dns_fallback_normalizes_service_port(monkeypatch, port, expected):
+    import socket
+    import nau_auth
+    import nau_core
+
+    def system_lookup(*_args):
+        raise socket.gaierror(-2, 'system DNS failed')
+
+    monkeypatch.setattr(socket, 'getaddrinfo', system_lookup)
+    monkeypatch.setattr(nau_core, 'resolve_host_via_dns',
+                        lambda *_a, **_kw: ['10.200.3.4'])
+    with nau_auth._campus_dns_fallback('cas.nau.edu.cn'):
+        rows = socket.getaddrinfo('cas.nau.edu.cn', port)
+    assert rows[0][4] == ('10.200.3.4', expected)
+
+
+def test_campus_dns_fallback_rejects_ipv6_and_unknown_service(monkeypatch):
+    import socket
+    import nau_auth
+    import nau_core
+
+    original_error = socket.gaierror(-2, 'system DNS failed')
+
+    def system_lookup(*_args):
+        raise original_error
+
+    monkeypatch.setattr(socket, 'getaddrinfo', system_lookup)
+    monkeypatch.setattr(nau_core, 'resolve_host_via_dns',
+                        lambda *_a, **_kw: pytest.fail('不得回退非 IPv4 请求'))
+    with nau_auth._campus_dns_fallback('cas.nau.edu.cn'):
+        with pytest.raises(socket.gaierror) as caught:
+            socket.getaddrinfo('cas.nau.edu.cn', 443, socket.AF_INET6)
+        assert caught.value is original_error
+
+    monkeypatch.setattr(nau_core, 'resolve_host_via_dns',
+                        lambda *_a, **_kw: ['10.200.3.4'])
+    monkeypatch.setattr(socket, 'getservbyname',
+                        lambda *_a: (_ for _ in ()).throw(OSError('unknown service')))
+    with nau_auth._campus_dns_fallback('cas.nau.edu.cn'):
+        with pytest.raises(socket.gaierror) as caught:
+            socket.getaddrinfo('cas.nau.edu.cn', 'not-a-service')
+        assert caught.value is original_error
+
+    with nau_auth._campus_dns_fallback('cas.nau.edu.cn'):
+        with pytest.raises(socket.gaierror) as caught:
+            socket.getaddrinfo('cas.nau.edu.cn', b'\xff')
+        assert caught.value is original_error
+
+
+def test_injected_session_factory_bypasses_global_dns_patch(monkeypatch):
+    nau_auth = _patch_login_environment(monkeypatch)
+    monkeypatch.setattr(nau_auth, '_campus_dns_fallback',
+                        lambda *_a, **_kw: pytest.fail('单测会话不得修改全局 DNS'))
+    fake = _CloseTrackingSession(succeed_on_attempt=1)
+    result = nau_auth.login(
+        nau_auth.AuthConfig(username='u', password='p'),
+        source_ip='10.0.0.9', session_factory=lambda: fake)
+    assert result.ok is True
+    assert fake.close_calls == 1
+
+
+class _OfflineCasSession:
+    def __init__(self):
+        self.cookies = _FakeCookies()
+        self.close_calls = 0
+        self.get_calls = 0
+
+    def get(self, *_args, **_kwargs):
+        self.get_calls += 1
+        raise TimeoutError('CAS unreachable')
+
+    def post(self, *_args, **_kwargs):
+        raise AssertionError('离线路径不得执行 POST')
+
+    def close(self):
+        self.close_calls += 1
+
+
+def test_transport_failures_stop_after_one_loop_attempt(monkeypatch):
+    nau_auth = _patch_login_environment(monkeypatch)
+    fake = _OfflineCasSession()
+    cfg = nau_auth.AuthConfig(username='u', password='p', max_captcha_retry=15)
+
+    result = nau_auth.login(cfg, source_ip='10.0.0.9', session_factory=lambda: fake)
+
+    assert result.ok is False
+    assert len(result.detail['attempts']) == 1
+    assert result.detail['error_kind'] == 'transport'
+    assert fake.get_calls == 2  # 首轮探测 + 循环内第一次重试
+    assert fake.close_calls == 1
+
+
+def test_captcha_then_post_transport_errors_fail_fast(monkeypatch):
+    nau_auth = _patch_login_environment(monkeypatch)
+
+    class CaptchaThenPostTimeout(FakeCasSession):
+        def __init__(self):
+            super().__init__(succeed_on_attempt=1)
+            self.captcha_calls = 0
+
+        def get(self, url, **kwargs):
+            if 'getCaptcha' in url:
+                self.captcha_calls += 1
+                if self.captcha_calls == 1:
+                    raise TimeoutError('captcha timeout')
+            return super().get(url, **kwargs)
+
+        def post(self, url, data=None, **kwargs):
+            raise TimeoutError('post timeout')
+
+    fake = CaptchaThenPostTimeout()
+    result = nau_auth.login(
+        nau_auth.AuthConfig(username='u', password='p', max_captcha_retry=5),
+        source_ip='10.0.0.9', session_factory=lambda: fake)
+    assert result.ok is False
+    assert result.detail['error_kind'] == 'transport'
+    assert len(result.detail['attempts']) == 2
+    assert fake.captcha_calls == 2
+
+
+class _RejectedCasSession(FakeCasSession):
+    def __init__(self, error_text):
+        super().__init__(succeed_on_attempt=99)
+        self.error_text = error_text
+
+    def post(self, url, data=None, **kwargs):
+        self.posts.append(dict(data or {}))
+        self.post_urls.append(url)
+        return _FakeResp('<div id="msgContent">%s</div>' % self.error_text, url)
+
+
+@pytest.mark.parametrize('error_text', ['密码错误', '用户名或密码不正确', '账号已锁定', '账号被冻结'])
+def test_fatal_auth_rejection_stops_immediately(monkeypatch, error_text):
+    nau_auth = _patch_login_environment(monkeypatch)
+    fake = _RejectedCasSession(error_text)
+    cfg = nau_auth.AuthConfig(username='u', password='p', max_captcha_retry=15)
+
+    result = nau_auth.login(cfg, source_ip='10.0.0.9', session_factory=lambda: fake)
+
+    assert result.ok is False
+    assert len(fake.posts) == 1
+    assert result.detail['error_kind'] == 'auth_rejected'
+
+
+def test_captcha_error_still_uses_configured_retry_limit(monkeypatch):
+    nau_auth = _patch_login_environment(monkeypatch)
+    fake = _RejectedCasSession('验证码错误')
+    cfg = nau_auth.AuthConfig(username='u', password='p', max_captcha_retry=3)
+
+    result = nau_auth.login(cfg, source_ip='10.0.0.9', session_factory=lambda: fake)
+
+    assert result.ok is False
+    assert len(fake.posts) == 3
+    assert result.detail.get('error_kind') is None
