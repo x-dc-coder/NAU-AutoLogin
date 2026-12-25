@@ -579,7 +579,7 @@ def _local_ipv6_for(ipv4):
         return ""
 
 
-def _is_online(ip, portal_ip, source_ip=None):
+def _is_online(ip, portal_ip, source_ip=None, account=None):
     """委托 nau_core.is_online 做真实判活；目标 IP 与绑定源 IP 可以不同。
 
     NAT 场景下 ip 是门户返回的 WAN 地址，source_ip 才是可 bind 的本机私网地址。
@@ -591,7 +591,7 @@ def _is_online(ip, portal_ip, source_ip=None):
         return None, "nau_core 不可用，跳过判活: %s" % exc
 
     try:
-        online, row, reason = is_online(ip, source_ip=source_ip or ip)
+        online, row, reason = is_online(ip, source_ip=source_ip or ip, account=account)
         return bool(online), str(reason or "")
     except Exception as exc:
         # 判活失败不等于未在线，单独标注，绝不冒充"未在线"
@@ -799,8 +799,9 @@ def _login_with_session(cfg, session, detail, source_ip=None, local_ip=None,
 
     def verify_online():
         if state_ip == local_ip:
-            return _is_online(state_ip, cfg.portal_ip)
-        return _is_online(state_ip, cfg.portal_ip, source_ip=local_ip)
+            return _is_online(state_ip, cfg.portal_ip, account=cfg.username)
+        return _is_online(state_ip, cfg.portal_ip, source_ip=local_ip,
+                          account=cfg.username)
 
     if verbose:
         print("[*] 源 IP:", local_ip, "| state IP:", state_ip,
@@ -1037,7 +1038,7 @@ def ensure_online(cfg, source_ip=None, force=False, verbose=False):
             if verbose:
                 print("[!] 无法确定本机出口 IP，直接尝试登录")
         else:
-            online, reason = _is_online(probe_ip, cfg.portal_ip)
+            online, reason = _is_online(probe_ip, cfg.portal_ip, account=cfg.username)
             probe["verified"] = online
             probe["verify_reason"] = reason
             probe["source_ip"] = probe_ip

@@ -176,6 +176,29 @@ def test_install_sh_checks_modules():
     assert 'nau_auth.py' in src
 
 
+def test_linux_service_and_install_contracts():
+    service = read('deploy/nau-autologin.service')
+    install = read('deploy/install.sh')
+    assert 'AmbientCapabilities=CAP_NET_ADMIN' in service
+    assert 'CapabilityBoundingSet=CAP_NET_ADMIN' in service
+    assert 'NoNewPrivileges=true' in service
+    assert 'ProtectSystem=strict' in service
+    assert 'StateDirectory=nau-autologin' in service
+    assert 'CacheDirectory=nau-autologin' in service
+    assert '--check-deps' in install
+    assert '--allow-missing-deps' in install
+    assert 'PYTHONPATH' in install
+    assert 'PY_VER=' in install and '3.8' in install
+
+
+def test_install_sh_syntax():
+    import subprocess
+    result = subprocess.run(['bash', '-n'],
+                            input=read('deploy/install.sh').replace('\r\n', '\n').encode('utf-8'),
+                            capture_output=True)
+    assert result.returncode == 0, result.stderr.decode('utf-8', 'replace')
+
+
 # ---------------------------------------------------------------------------
 # 需求 12：配置有效性
 # ---------------------------------------------------------------------------

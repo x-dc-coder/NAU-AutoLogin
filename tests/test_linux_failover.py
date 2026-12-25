@@ -197,6 +197,169 @@ def test_route_metrics_disabled_does_not_call_route_fn(mod, monkeypatch):
     assert controller.run_once() is True
 
 
+def test_route_metrics_permission_denied_is_not_cached(mod, monkeypatch, capsys):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    net.probes["10.0.0.2"] = (True, "204")
+    calls = []
+
+    def denied(*_args, **_kwargs):
+        calls.append(1)
+        raise RuntimeError("RTNETLINK answers: Operation not permitted")
+
+    cfg = settings(mod, failover=failover_policy(mod, manage_route_metric=True))
+    controller = mod.FailoverController(cfg, now_fn=clock, route_fn=denied)
+    assert controller.run_once() is True
+    controller._ensure_route_metrics(controller.channels["primary"])
+    assert len(calls) == 2
+    assert controller._applied_route_signature is None
+    output = capsys.readouterr().out
+    assert "CAP_NET_ADMIN" in output
+    assert "整机默认出口未切换" in output
+
+
+def test_apply_route_metrics_keeps_lowest_gateway_and_warns_competition(mod, monkeypatch, capsys):
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        if cmd[1:3] == ["route", "show"]:
+            return ("default via 192.168.2.1 dev eth0 metric 900\n"
+                    "default via 192.168.2.2 dev eth0 metric 100\n"
+                    "default via 10.0.0.1 dev tailscale0\n")
+        return ""
+
+    monkeypatch.setattr(mod, "_run_route_command", run)
+    assert mod.apply_route_metrics(
+        "wlan0", "eth0", active_metric=600, standby_metric=700) is True
+    assert ["ip", "route", "replace", "default", "via", "192.168.2.2",
+            "dev", "eth0", "metric", "700"] in calls
+    assert ["ip", "route", "del", "default", "dev", "eth0", "metric", "100"] in calls
+    assert ["ip", "route", "del", "default", "via", "192.168.2.1",
+            "dev", "eth0", "metric", "900"] in calls
+    output = capsys.readouterr().out
+    assert "竞争" in output
+    assert "tailscale0" in output and "10.0.0.1" in output and "metric=0" in output
+
+
+def test_apply_route_metrics_permission_denied_logs_degradation(mod, monkeypatch, capsys):
+    def run(cmd):
+        if cmd[1:3] == ["route", "show"]:
+            return "default via 10.0.0.1 dev eth0 metric 100\n"
+        raise RuntimeError("RTNETLINK answers: EPERM")
+
+    monkeypatch.setattr(mod, "_run_route_command", run)
+    assert mod.apply_route_metrics(
+        "eth0", "wlan0", active_metric=100, standby_metric=700) is False
+    output = capsys.readouterr().out
+    assert "CAP_NET_ADMIN" in output and "整机默认出口未切换" in output
+    assert "路由 metric 已更新" not in output
+
+
+def test_release_backup_session_only_marks_confirmed_success(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    controller = net.make_controller(clock)
+    backup = controller.channels["backup"]
+    backup.ip = "10.0.0.3"
+    results = iter([(False, "unconfirmed"), (True, "released")])
+    calls = []
+
+    def logout(*_a, **_kw):
+        calls.append(1)
+        return next(results)
+
+    monkeypatch.setattr(mod.nau_core, "logout", logout)
+    controller._release_backup_session_once(backup)
+    assert controller._released_backup_ip is None
+    controller._release_backup_session_once(backup)
+    assert controller._released_backup_ip == "10.0.0.3"
+    controller._release_backup_session_once(backup)
+    assert len(calls) == 2
+
+
+def test_release_backup_session_returns_false_without_mac_or_core(mod, monkeypatch):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    controller = net.make_controller(clock)
+    backup = controller.channels["backup"]
+    backup.ip = "10.0.0.3"
+    monkeypatch.setattr(mod.nau_core, "mac_for_ip", lambda _ip: "")
+    assert controller._release_backup_session(backup) is False
+    monkeypatch.setattr(mod, "nau_core", None)
+    assert controller._release_backup_session(backup) is False
+
+
+def test_physical_ipv4_prefers_wired_over_wireless(mod, monkeypatch, tmp_path):
+    for name in ("wlan0", "eth0"):
+        (tmp_path / name / "device").mkdir(parents=True)
+    monkeypatch.setattr(mod, "Path", lambda _path: tmp_path)
+    monkeypatch.setattr(mod, "_iface_ipv4", lambda name: {
+        "wlan0": "10.0.0.3", "eth0": "192.168.2.2"}[name])
+    assert mod._find_physical_ipv4() == "192.168.2.2"
+
+
+def test_vendor_injection_detects_both_layouts_without_duplicates(mod, tmp_path):
+    root = tmp_path / "repo"
+    nested = root / "linux"
+    vendor = root / "vendor"
+    vendor.mkdir(parents=True)
+    nested.mkdir()
+    paths = [str(tmp_path / "explicit")]
+    assert mod._inject_vendor_paths([root, nested], paths) == [str(vendor)]
+    assert str(vendor) not in mod._inject_vendor_paths([root, nested], paths)
+
+
+def test_check_auth_dependencies_reports_each_failure(mod):
+    seen = []
+
+    def importer(name):
+        seen.append(name)
+        if name in ("PIL.Image", "cv2"):
+            raise ImportError("missing " + name)
+        return object()
+
+    status = mod.check_auth_dependencies(importer)
+    assert seen == ["requests", "Crypto.Cipher.AES", "PIL.Image", "ddddocr", "onnxruntime", "cv2"]
+    assert [item[0] for item in status if not item[1]] == ["PIL.Image", "cv2"]
+    assert all("missing" in item[2] for item in status if not item[1])
+
+
+def test_check_deps_cli_does_not_require_credentials(mod, monkeypatch):
+    monkeypatch.setattr(mod, "check_auth_dependencies",
+                        lambda _fn=None: [("requests", False, "missing")])
+    assert mod.main(["--check-deps"]) == 1
+    monkeypatch.setattr(mod, "check_auth_dependencies",
+                        lambda _fn=None: [("requests", True, "")])
+    assert mod.main(["--check-deps"]) == 0
+
+
+def test_dynamic_user_config_dirs_are_used_without_home(mod, monkeypatch, tmp_path):
+    explicit = tmp_path / "explicit"
+    configured = tmp_path / "configured"
+    explicit.mkdir()
+    configured.mkdir()
+    for directory in (explicit, configured):
+        (directory / ".env").write_text("NAU_CONFIG_TEST=1\n", encoding="utf-8")
+        (directory / "config.ini").write_text("[portal]\niface=eth0\n", encoding="utf-8")
+    monkeypatch.setenv("NAU_CONFIG_DIR", str(explicit))
+    monkeypatch.setenv("CONFIGURATION_DIRECTORY", str(configured))
+    path_type = type(tmp_path)
+
+    class NoHomePath(path_type):
+        @classmethod
+        def home(cls):
+            raise RuntimeError("ProtectHome=yes")
+
+    monkeypatch.setattr(mod, "Path", NoHomePath)
+    monkeypatch.setenv("NAU_USERNAME", "u")
+    monkeypatch.setenv("NAU_PASSWORD", "p")
+    monkeypatch.delenv("NAU_CONFIG_TEST", raising=False)
+    mod.load_env()
+    assert os.environ["NAU_CONFIG_TEST"] == "1"
+    assert mod.load_settings().iface == "eth0"
+
+
 def test_apply_route_metrics_only_updates_specified_interfaces(mod, monkeypatch):
     calls = []
 
@@ -913,18 +1076,18 @@ def test_primary_stable_releases_backup_session_once(mod, monkeypatch):
     assert controller._released_backup_ip is None
 
 
-def test_primary_stable_caches_backup_ip_even_without_mac(mod, monkeypatch):
+def test_primary_stable_retries_backup_release_without_mac(mod, monkeypatch):
     clock = Clock()
     net = FakeNetwork(mod, monkeypatch)
     net.probes["10.0.0.2"] = (True, "204")
     controller = net.make_controller(clock)
     released = []
     monkeypatch.setattr(controller, "_release_backup_session",
-                        lambda backup: released.append(backup.ip))
+                        lambda backup: released.append(backup.ip) or False)
     controller.run_once()
     controller.run_once()
-    assert released == ["10.0.0.3"]
-    assert controller._released_backup_ip == "10.0.0.3"
+    assert released == ["10.0.0.3", "10.0.0.3"]
+    assert controller._released_backup_ip is None
 
 
 @pytest.mark.parametrize("virtual_ip", ["198.18.0.1", "100.64.0.7", "127.0.0.1", "169.254.1.1"])
@@ -1110,3 +1273,46 @@ def test_linux_source_remains_python38_compatible():
     source = (ROOT / "linux" / "nau_keepalive.py").read_text(encoding="utf-8")
     ast.parse(source, feature_version=(3, 8))
     assert "_DATACLASS_SLOTS" in source
+
+
+def test_apply_route_metrics_warns_unmanaged_p2p_and_mid_metric_routes(mod, monkeypatch, capsys):
+    def run(cmd):
+        if cmd[1:3] == ["route", "show"]:
+            return (
+                "default via 10.100.0.1 dev eth0 metric 100\n"
+                "default via 10.200.0.1 dev wlan0 metric 700\n"
+                "default dev tailscale0 scope link\n"
+                "default via 192.168.99.1 dev eth1 metric 300\n"
+            )
+        return ""
+
+    monkeypatch.setattr(mod, "_run_route_command", run)
+    assert mod.apply_route_metrics(
+        "eth0", "wlan0", active_metric=100, standby_metric=700) is True
+    output = capsys.readouterr().out
+    assert "tailscale0" in output and "metric=0" in output
+    assert "eth1" in output and "metric=300" in output and "备通道" in output
+
+
+def test_apply_route_metrics_same_metric_duplicate_gateway_is_idempotent(mod, monkeypatch):
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        if cmd[1:3] == ["route", "show"]:
+            return (
+                "default via 10.100.0.1 dev eth0 metric 100\n"
+                "default via 10.100.0.2 dev eth0 metric 100\n"
+                "default via 10.200.0.1 dev wlan0 metric 700\n"
+            )
+        if cmd[1:4] == ["route", "del", "default"]:
+            raise RuntimeError("RTNETLINK answers: No such process")
+        return ""
+
+    monkeypatch.setattr(mod, "_run_route_command", run)
+    assert mod.apply_route_metrics(
+        "eth0", "wlan0", active_metric=100, standby_metric=700) is True
+    assert not any(
+        cmd[1:4] == ["route", "del", "default"] and "100" in cmd
+        for cmd in calls
+    )

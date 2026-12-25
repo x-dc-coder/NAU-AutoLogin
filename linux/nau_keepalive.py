@@ -67,6 +67,22 @@ _DATACLASS_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
 # nau_core / nau_auth 位于仓库根目录; 兼容两种落位: 仓库内 linux/ 子目录运行,
 # 或安装后与 linux/ 同级的平铺布局。两种布局都把仓库根加进 sys.path。
 _HERE = Path(__file__).resolve().parent
+
+
+def _inject_vendor_paths(base_dirs=None, sys_path=None):
+    """前置注入两种布局下的 vendor；保留显式 PYTHONPATH 且不重复插入。"""
+    paths = sys.path if sys_path is None else sys_path
+    injected = []
+    for base_dir in (base_dirs or [_HERE.parent, _HERE]):
+        vendor = Path(base_dir) / "vendor"
+        value = str(vendor)
+        if vendor.is_dir() and value not in paths:
+            paths.insert(0, value)
+            injected.append(value)
+    return injected
+
+
+_inject_vendor_paths()
 for _p in (_HERE.parent, _HERE):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
@@ -201,10 +217,9 @@ def _parse_bool(raw, default=False):
 
 
 def load_env():
-    """加载 .env: 脚本目录 -> 仓库根 -> ~/.nau-autologin, 首个命中即止;
+    """加载 .env: 显式配置目录 -> systemd 目录 -> 脚本目录 -> 安全 HOME, 首个命中即止;
     已存在的环境变量优先, 不覆盖 (与 Windows 版一致)。"""
-    candidates = [_HERE / ".env", _HERE.parent / ".env",
-                  Path.home() / ".nau-autologin" / ".env"]
+    candidates = _env_candidates()
     for path in candidates:
         if not path.is_file():
             continue
@@ -219,6 +234,54 @@ def load_env():
         return
 
 
+def _home_config_dir():
+    """DynamicUser/ProtectHome 下 Path.home 可能抛 RuntimeError，必须安全降级。"""
+    try:
+        return Path.home() / ".nau-autologin"
+    except (RuntimeError, OSError):
+        return None
+
+
+def _configured_dirs(keys):
+    dirs = []
+    for key in keys:
+        value = os.environ.get(key, "").strip()
+        if value:
+            path = Path(value)
+            if path not in dirs:
+                dirs.append(path)
+    return dirs
+
+
+def _config_candidates(filename):
+    home = _home_config_dir()
+    paths = _configured_dirs(("NAU_CONFIG_DIR", "CONFIGURATION_DIRECTORY"))
+    paths += [_HERE, _HERE.parent]
+    if home is not None:
+        paths.append(home)
+    candidates = []
+    for directory in paths:
+        path = directory / filename
+        if path not in candidates:
+            candidates.append(path)
+    return candidates
+
+
+def _env_candidates():
+    home = _home_config_dir()
+    paths = _configured_dirs(("NAU_CONFIG_DIR", "CONFIGURATION_DIRECTORY",
+                              "CREDENTIALS_DIRECTORY"))
+    paths += [_HERE, _HERE.parent]
+    if home is not None:
+        paths.append(home)
+    candidates = []
+    for directory in paths:
+        path = directory / ".env"
+        if path not in candidates:
+            candidates.append(path)
+    return candidates
+
+
 def load_settings(config_path=None):
     """config.ini ([portal] + [cas]) + 环境变量 -> Settings; 缺凭据抛 MissingCredentialError。
 
@@ -230,8 +293,7 @@ def load_settings(config_path=None):
     # 兼容 str 传入 (手动调用/单元测试), 内部统一用 Path
     if config_path is not None and not isinstance(config_path, Path):
         config_path = Path(config_path)
-    paths = [config_path] if config_path else [
-        _HERE / "config.ini", Path.home() / ".nau-autologin" / "config.ini"]
+    paths = [config_path] if config_path else _config_candidates("config.ini")
     for path in paths:
         if path is not None and path.is_file():
             cfg.read(path, encoding="utf-8")
@@ -369,6 +431,40 @@ def _load_failover_settings(cfg, iface, use_proxy, check_interval):
 # 平台差异只允许出现在这一段: 本机出口 IP 探测、外网探针 (含 IPv6 补测)。
 # 判活一律走 nau_core.is_online, 认证一律走 nau_auth.login。
 
+_AUTH_DEPENDENCIES = (
+    "requests", "Crypto.Cipher.AES", "PIL.Image", "ddddocr", "onnxruntime", "cv2")
+
+
+def check_auth_dependencies(import_fn=None):
+    """逐项检查真实认证依赖，返回 (模块名, 是否可用, 原因) 列表。"""
+    importer = import_fn or __import__
+    status = []
+    for name in _AUTH_DEPENDENCIES:
+        try:
+            importer(name)
+        except Exception as exc:
+            status.append((name, False, "%s: %s" % (type(exc).__name__, exc)))
+        else:
+            status.append((name, True, ""))
+    return status
+
+
+def report_auth_dependencies(status=None):
+    """输出启动依赖摘要；返回是否全部可用，不阻断纯标准库模块导入。"""
+    status = check_auth_dependencies() if status is None else status
+    for name, ok, reason in status:
+        if ok:
+            log("INFO", "认证依赖就绪: %s" % name)
+        else:
+            log("ERROR", "认证依赖缺失: %s (%s)" % (name, reason))
+    missing = [name for name, ok, _reason in status if not ok]
+    if missing:
+        log("WARN", "认证依赖不完整，自动登录不可用: %s；请执行 --check-deps 或补装 requirements.txt"
+            % ", ".join(missing))
+        return False
+    log("INFO", "认证依赖自检通过: %s" % ", ".join(_AUTH_DEPENDENCIES))
+    return True
+
 _VIRTUAL_IP_NETS: Final = (
     ipaddress.ip_network("198.18.0.0/15"),   # RFC 2544 / Clash·Mihomo TUN & Fake-IP
     ipaddress.ip_network("100.64.0.0/10"),   # RFC 6598 CGNAT / Tailscale
@@ -428,9 +524,10 @@ def _find_physical_ipv4():
         ip = _iface_ipv4(name)
         if not ip or _is_virtual_ip(ip):
             continue
-        # 优先级：无线/有线物理口优先，10.x 校园网内网段最优先
+        # 优先级：有线优先于无线，再在同类型内优先 10.x 校园网段。
         prio = (
-            0 if lower.startswith(("wlan", "wlp")) else (1 if lower.startswith(("eth", "enp", "eno")) else 2),
+            0 if lower.startswith(("eth", "enp", "eno", "ens"))
+            else (1 if lower.startswith(("wlan", "wlp")) else 2),
             0 if ip.startswith("10.") else 1,
         )
         candidates.append((prio, name, ip))
@@ -613,7 +710,8 @@ def portal_login_ex(settings, local_ip, *, sleep_fn=None):
             if verified is not True and nau_core is not None:
                 try:
                     portal_ok, _row, portal_reason = nau_core.is_online(
-                        local_ip, api_base=settings.portal_api, source_ip=local_ip)
+                        local_ip, api_base=settings.portal_api, source_ip=local_ip,
+                        account=settings.username)
                     if portal_ok:
                         verified = True
                         verify_reason = f"延迟门户复核通过 ({portal_reason})"
@@ -652,7 +750,8 @@ def verify_portal_session(settings, local_ip):
         return f"在线核验跳过: nau_core 不可用 ({CORE_IMPORT_ERROR})"
     try:
         online, row, reason = nau_core.is_online(
-            local_ip, api_base=settings.portal_api, source_ip=local_ip)
+            local_ip, api_base=settings.portal_api, source_ip=local_ip,
+            account=settings.username)
     except Exception as e:
         return f"在线核验查询失败 (不影响登录结果): {e}"
     if online:
@@ -694,51 +793,96 @@ def _run_route_command(cmd):
     return completed.stdout or ""
 
 
+def _is_route_permission_error(exc):
+    text = str(exc).lower()
+    return ("operation not permitted" in text or "eperm" in text
+            or "permission denied" in text)
+
+
+def _route_degradation_warning(iface, exc):
+    log("WARN", "网卡 %s 路由 metric 调整失败: %s；缺少 CAP_NET_ADMIN 权限，"
+                "整机默认出口未切换，仅降级为按源 IP 绑定探测/认证"
+        % (iface, exc))
+
+
 def apply_route_metrics(active_iface, standby_iface, *, active_metric, standby_metric):
-    """仅替换两个指定网卡的默认路由 metric；无默认网关或权限不足时告警。"""
+    """替换受管网卡默认路由 metric，保留每网卡最低 metric 网关并检测竞争。"""
     try:
         output = _run_route_command(["ip", "route", "show", "default"])
     except Exception as exc:
         log("WARN", f"读取默认路由失败，保持系统路由不变: {exc}")
         return False
 
-    gateways = {}
-    old_metrics = {}
+    routes_by_iface = {}
     for line in output.splitlines():
         dev = re.search(r"(?:^|\s)dev\s+(\S+)", line)
+        if not dev:
+            continue
         gateway = re.search(r"(?:^|\s)via\s+(\S+)", line)
         old_m = re.search(r"(?:^|\s)metric\s+(\d+)", line)
-        if dev and gateway:
-            ifname = dev.group(1)
-            gateways[ifname] = gateway.group(1)
-            if old_m:
-                old_metrics.setdefault(ifname, set()).add(old_m.group(1))
+        routes_by_iface.setdefault(dev.group(1), []).append(
+            (gateway.group(1) if gateway else None, int(old_m.group(1)) if old_m else 0))
+
+    managed = {active_iface, standby_iface}
+    for iface, routes in routes_by_iface.items():
+        if iface in managed:
+            continue
+        for gateway, metric in routes:
+            gw_desc = gateway or "direct"
+            if metric <= active_metric:
+                log("WARN", "全局出口竞争风险: 非受管网卡 %s gateway=%s metric=%s "
+                            "不高于期望主通道 %s metric=%s，可能接管整机默认出口（请核对路由/策略，勿盲目删除正常 VPN 路由）"
+                    % (iface, gw_desc, metric, active_iface, active_metric))
+            elif standby_iface and metric <= standby_metric:
+                log("WARN", "备通道出口竞争风险: 非受管网卡 %s gateway=%s metric=%s "
+                            "高于当前 %s metric=%s 但不高于备通道 %s metric=%s，切备后可能优先接管出口"
+                    % (iface, gw_desc, metric, active_iface, active_metric,
+                       standby_iface, standby_metric))
 
     ok = True
     for iface, metric in ((active_iface, active_metric), (standby_iface, standby_metric)):
         if not iface:
             continue
-        gateway = gateways.get(iface)
-        if not gateway:
-            log("WARN", f"网卡 {iface} 无 IPv4 默认网关，跳过路由 metric 调整")
+        routes = routes_by_iface.get(iface)
+        if not routes:
+            log("WARN", f"网卡 {iface} 无 IPv4 默认路由，跳过路由 metric 调整")
             continue
+        gateway = min(routes, key=lambda item: item[1])[0]
         target_m = str(metric)
+        replace_cmd = ["ip", "route", "replace", "default"]
+        if gateway:
+            replace_cmd.extend(["via", gateway])
+        replace_cmd.extend(["dev", iface, "metric", target_m])
         try:
-            _run_route_command(["ip", "route", "replace", "default",
-                                "via", gateway, "dev", iface, "metric", target_m])
-            # replace 对不同 metric 不会自动删除旧条目，清理残留避免双条 default 路由
-            for prev_m in sorted(old_metrics.get(iface, set())):
-                if prev_m != target_m:
-                    try:
-                        _run_route_command(["ip", "route", "del", "default",
-                                            "dev", iface, "metric", prev_m])
-                    except Exception as exc:
-                        ok = False
-                        log("WARN", f"清理网卡 {iface} 旧默认路由 metric {prev_m} 失败: {exc}")
-            log("INFO", f"路由 metric 已更新: {iface}={metric}")
+            _run_route_command(replace_cmd)
         except Exception as exc:
             ok = False
-            log("WARN", f"调整网卡 {iface} 路由 metric 失败: {exc}")
+            if _is_route_permission_error(exc):
+                _route_degradation_warning(iface, exc)
+            else:
+                log("WARN", f"调整网卡 {iface} 路由 metric 失败: {exc}")
+            continue
+        # replace 已覆盖同 metric 条目，仅去重清理其他 metric 的旧 default 路由。
+        seen_cleanup = set()
+        for prev_gateway, prev_m in routes:
+            if prev_m == metric:
+                continue
+            key = (prev_gateway, prev_m)
+            if key in seen_cleanup:
+                continue
+            seen_cleanup.add(key)
+            command = ["ip", "route", "del", "default"]
+            if prev_gateway and prev_gateway != gateway:
+                command.extend(["via", prev_gateway])
+            command.extend(["dev", iface, "metric", str(prev_m)])
+            try:
+                _run_route_command(command)
+            except Exception as exc:
+                if "no such process" in str(exc).lower():
+                    continue
+                ok = False
+                log("WARN", f"清理网卡 {iface} 旧默认路由 metric {prev_m} 失败: {exc}")
+        log("INFO", f"路由 metric 已更新: {iface}={metric}")
     return ok
 
 
@@ -854,7 +998,11 @@ class FailoverController:
                 active_metric=active_metric,
                 standby_metric=self.policy.degraded_route_metric)
         except Exception as exc:
-            log("WARN", f"预应用路由 metric 异常，继续使用源 IP 绑定通道: {exc}")
+            if _is_route_permission_error(exc):
+                _route_degradation_warning(target_channel.iface, exc)
+                self._applied_route_signature = None
+            else:
+                log("WARN", f"预应用路由 metric 异常，继续使用源 IP 绑定通道: {exc}")
             return
         if result is not False:
             self._applied_route_signature = signature
@@ -870,33 +1018,36 @@ class FailoverController:
     def _release_backup_session(self, backup):
         """主通道回切成功后，定向释放非 NAT 备通道直连会话。"""
         if not self.policy.release_backup_session_on_failback or nau_core is None:
-            return
+            return False
         if not backup.ip or nau_core._is_nat_private_ip(backup.ip):
-            return
+            return False
         try:
             mac = nau_core.mac_for_ip(backup.ip)
             if not mac:
                 log("WARN", f"备通道 {backup.ip} 无 MAC，跳过会话释放")
-                return
+                return False
             ok, message = nau_core.logout(
                 backup.ip, mac, api_base=self.settings.portal_api,
                 account=self.settings.username, verify=False)
             if ok:
                 log("INFO", f"已定向释放备通道会话 {backup.ip}: {message}")
+                return True
             elif "Radius注销失败" in str(message):
                 log("INFO", f"备通道 {backup.ip} 门户无活跃会话，无需释放")
+                return True
             else:
                 log("WARN", f"备通道会话 {backup.ip} 释放未确认: {message}")
         except Exception as exc:
             log("WARN", f"释放备通道会话异常（不影响回切）: {exc}")
+        return False
 
     def _release_backup_session_once(self, backup):
         if not backup.ip or backup.ip == self._released_backup_ip or nau_core is None:
             return
         if nau_core._is_nat_private_ip(backup.ip):
             return
-        self._released_backup_ip = backup.ip
-        self._release_backup_session(backup)
+        if self._release_backup_session(backup):
+            self._released_backup_ip = backup.ip
 
     def _activate(self, channel):
         self._ensure_route_metrics(channel)
@@ -965,7 +1116,8 @@ class FailoverController:
         else:
             try:
                 portal_online, _row, check_reason = nau_core.is_online(
-                    channel.ip, api_base=self.settings.portal_api, source_ip=channel.ip)
+                    channel.ip, api_base=self.settings.portal_api, source_ip=channel.ip,
+                    account=self.settings.username)
             except Exception as exc:
                 if nau_core._is_nat_private_ip(channel.ip):
                     channel.fail_streak += 1
@@ -1098,6 +1250,7 @@ def run_failover_once(settings):
 def run_failover_daemon(settings):
     interval = settings.failover.check_interval
     controller = FailoverController(settings)
+    report_auth_dependencies()
     log("INFO", f"双通道守护启动: primary={settings.failover.primary_iface} "
                 f"backup={settings.failover.backup_iface} interval={interval}s")
     while True:
@@ -1137,7 +1290,8 @@ def run_cycle(settings):
     else:
         try:
             portal_online, _row, check_reason = nau_core.is_online(
-                local_ip, api_base=settings.portal_api, source_ip=local_ip)
+                local_ip, api_base=settings.portal_api, source_ip=local_ip,
+                account=settings.username)
         except Exception as e:
             # 复核失败不等价于掉线; 记录后继续走登录分支 (外网确实不通)
             log("WARN", f"门户复核查询失败 [{e}], 按疑似掉线处理")
@@ -1175,6 +1329,7 @@ def run_daemon(settings):
     log("INFO", f"probe={settings.detect_url} probe_v6={settings.detect_url_v6} interval={interval}s")
     log("INFO", f"auth=CAS OAuth (nau_auth) use_proxy={settings.use_proxy} "
                 f"max_captcha_retry={settings.max_captcha_retry}")
+    report_auth_dependencies()
     if nau_core is None:
         log("ERROR", f"nau_core 不可用, 判活与链路探测将全部失败: {CORE_IMPORT_ERROR}")
     if nau_auth is None:
@@ -1209,8 +1364,13 @@ def main(argv=None):
     parser.add_argument("--once", action="store_true",
                         help="run a single keepalive cycle then exit (install.sh health check)")
     parser.add_argument("--config", type=Path, default=None,
-                        help="config.ini 路径 (默认: 脚本目录或 ~/.nau-autologin/config.ini)")
+                        help="config.ini 路径 (优先级: --config > NAU_CONFIG_DIR > "
+                             "CONFIGURATION_DIRECTORY > 脚本目录 > ~/.nau-autologin)")
+    parser.add_argument("--check-deps", action="store_true",
+                        help="检查 CAS 认证依赖后退出，不读取账号配置")
     args = parser.parse_args(argv)
+    if args.check_deps:
+        return 0 if report_auth_dependencies() else 1
     try:
         settings = load_settings(args.config)
     except MissingCredentialError as e:

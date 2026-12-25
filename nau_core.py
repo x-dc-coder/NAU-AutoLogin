@@ -1125,7 +1125,8 @@ def _is_nat_private_ip(ip_str):
 
 
 def is_online(ip, *, api_base=DEFAULT_PORTAL_API, source_ip=None, timeout=DEFAULT_TIMEOUT,
-              transport=None, ac_ip=DEFAULT_AC_IP, mac=None):
+              transport=None, ac_ip=DEFAULT_AC_IP, mac=None, account=None,
+              expected_wan_ip=None):
     """真实认证判定（需求 8）：以 online_list 为准，返回 (online, row, reason)。
 
     source_ip 缺省时用 ip 本身绑定（F10: 不绑源时双网卡必然误判）。
@@ -1147,17 +1148,40 @@ def is_online(ip, *, api_base=DEFAULT_PORTAL_API, source_ip=None, timeout=DEFAUL
                 base_reason, target, row.get("online_session"))
 
     # 家用路由器 NAT 后，门户按请求来源反查并返回 WAN 地址，而不是本机私网 IP。
-    # 仅对 RFC1918 私网目标放宽；校园网直连 10.x 仍必须严格精确匹配。
+    # 仅对 RFC1918 私网目标放宽，且必须有账号或预期 WAN 证据；空记录绝不代表在线。
     if _is_nat_private_ip(target):
-        try:
-            total_online = int(total) >= 1
-        except (TypeError, ValueError):
-            total_online = False
-        if rows or total_online:
-            row = rows[0] if rows else None
-            wan_ip = (row or {}).get("online_ip", "unknown")
-            return True, row, "%s NAT 出口在线: online_ip=%s target=%s" % (
-                base_reason, wan_ip, target)
+        expected_account = str(account or "").strip()
+        expected_wan = str(expected_wan_ip or "").strip()
+        if not expected_account and not expected_wan:
+            return False, None, ("%s NAT 判活缺少 account/expected_wan_ip 校验依据，"
+                                 "拒绝仅凭 total 判在线" % base_reason)
+        saw_missing_account = False
+        saw_account_mismatch = False
+        for row in rows:
+            wan_ip = str(row.get("online_ip") or "").strip()
+            try:
+                ipaddress.ip_address(wan_ip)
+            except ValueError:
+                continue
+            row_account = str(row.get("user_account") or "").strip()
+            if expected_account:
+                if not row_account:
+                    saw_missing_account = True
+                    continue
+                if row_account.casefold() != expected_account.casefold():
+                    saw_account_mismatch = True
+                    continue
+            if expected_wan and not _ip_equal(wan_ip, expected_wan):
+                continue
+            return True, row, "%s NAT 出口在线: online_ip=%s account=%s target=%s" % (
+                base_reason, wan_ip, row_account or "未提供", target)
+        if expected_account and saw_account_mismatch and not saw_missing_account:
+            return False, None, "%s NAT 出口在线记录账号不匹配 (target=%s)" % (base_reason, target)
+        if expected_account and saw_missing_account and not saw_account_mismatch:
+            return False, None, "%s NAT 出口在线记录缺少 user_account 字段 (target=%s)" % (base_reason, target)
+        if expected_account and saw_missing_account and saw_account_mismatch:
+            return False, None, "%s NAT 出口在线记录账号不匹配或缺少 user_account (target=%s)" % (base_reason, target)
+        return False, None, "%s NAT 出口无匹配在线记录 (target=%s)" % (base_reason, target)
 
     return False, None, "%s 不含目标 %s" % (base_reason, target)
 

@@ -201,10 +201,12 @@ def test_is_online_static_marker_not_used(fake_transport):
 def test_is_online_nat_private_target_accepts_wan_row(fake_transport, target):
     import nau_core
     wan_row = online_row("10.100.104.68", "aabbccddeeff")
+    wan_row["user_account"] = "20261225"
     fake_transport.add("/online_list", body=jsonp({
         "result": 1, "total": 1, "list": [wan_row]}))
 
-    online, row, reason = nau_core.is_online(target, transport=fake_transport)
+    online, row, reason = nau_core.is_online(
+        target, transport=fake_transport, account="20261225")
 
     assert online is True
     assert row["online_ip"] == "10.100.104.68"
@@ -213,14 +215,85 @@ def test_is_online_nat_private_target_accepts_wan_row(fake_transport, target):
     assert fake_transport.calls_matching("/online_list")[0]["source_ip"] == target
 
 
-def test_is_online_nat_total_without_rows_means_online(fake_transport):
+def test_is_online_nat_total_without_rows_means_offline(fake_transport):
     import nau_core
     fake_transport.add("/online_list", body=jsonp({
         "result": 1, "total": 1, "list": []}))
-    online, row, reason = nau_core.is_online("192.168.2.20", transport=fake_transport)
-    assert online is True
+    online, row, reason = nau_core.is_online(
+        "192.168.2.20", transport=fake_transport, account="20261225")
+    assert online is False
     assert row is None
+    assert "NAT" in reason
+
+
+@pytest.mark.parametrize("kwargs", [
+    {},
+    {"account": "other-user"},
+    {"account": "20261225", "expected_wan_ip": "10.100.104.99"},
+    {"account": "20261225", "expected_wan_ip": "not-an-ip"},
+])
+def test_is_online_nat_rejects_unproven_rows(fake_transport, kwargs):
+    import nau_core
+    row = online_row("10.100.104.68", "aabbccddeeff")
+    row["user_account"] = "20261225"
+    fake_transport.add("/online_list", body=jsonp({
+        "result": 1, "total": 1, "list": [row]}))
+    online, matched, reason = nau_core.is_online(
+        "192.168.2.20", transport=fake_transport, **kwargs)
+    assert online is False
+    assert matched is None
+    assert "NAT" in reason
+
+
+@pytest.mark.parametrize("online_ip,user_account", [
+    ("10.100.104.68", " 20261225 "),
+    ("10.100.104.68", "20261225"),
+])
+def test_is_online_nat_accepts_matching_account_and_wan(fake_transport, online_ip, user_account):
+    import nau_core
+    row = online_row(online_ip, "aabbccddeeff")
+    row["user_account"] = user_account
+    fake_transport.add("/online_list", body=jsonp({
+        "result": 1, "total": 2, "list": [row]}))
+    online, matched, reason = nau_core.is_online(
+        "192.168.2.20", transport=fake_transport, account="20261225",
+        expected_wan_ip="10.100.104.68")
+    assert online is True
+    assert matched == row
     assert "NAT 出口在线" in reason
+
+
+@pytest.mark.parametrize("bad_ip", ["", "not-an-ip"])
+def test_is_online_nat_rejects_invalid_online_ip(fake_transport, bad_ip):
+    import nau_core
+    row = online_row(bad_ip, "aabbccddeeff")
+    row["user_account"] = "20261225"
+    fake_transport.add("/online_list", body=jsonp({
+        "result": 1, "total": 1, "list": [row]}))
+    assert nau_core.is_online("192.168.2.20", transport=fake_transport,
+                              account="20261225")[0] is False
+
+
+def test_is_online_nat_distinguishes_missing_account_and_mismatch_reason(fake_transport):
+    import nau_core
+    row_missing = online_row("10.100.104.68", "aabbccddeeff")
+    row_missing.pop("user_account", None)
+    fake_transport.add("/online_list", body=jsonp({
+        "result": 1, "total": 1, "list": [row_missing]}))
+    ok1, _r1, reason1 = nau_core.is_online(
+        "192.168.2.20", transport=fake_transport, account="20261225")
+    assert ok1 is False
+    assert "缺少 user_account" in reason1
+
+    t2 = fake_transport.__class__()
+    row_other = online_row("10.100.104.68", "aabbccddeeff")
+    row_other["user_account"] = "other-user"
+    t2.add("/online_list", body=jsonp({
+        "result": 1, "total": 1, "list": [row_other]}))
+    ok2, _r2, reason2 = nau_core.is_online(
+        "192.168.2.20", transport=t2, account="20261225")
+    assert ok2 is False
+    assert "账号不匹配" in reason2
 
 
 def test_is_online_direct_campus_target_still_requires_exact_ip(fake_transport):

@@ -39,6 +39,7 @@ import time
 import subprocess
 import logging
 import logging.handlers
+import ipaddress
 from datetime import date
 import ctypes
 from ctypes import wintypes
@@ -596,6 +597,52 @@ def run_silent_cmd(cmd_list, timeout=8):
     except Exception as e:
         return -1, str(e)
 
+# Windows 对重复保存的校园网 Profile 自动追加数字后缀（如 i-NAU 2 / i-NAU 3）。
+# 名称都未知时才用校园网直连无线网段辅助识别，避免把第三方热点误判为校园网。
+CAMPUS_WLAN_NETWORK = ipaddress.ip_network("10.200.0.0/16")
+DISCONNECT_RETRY_BASE_SECONDS = 30
+DISCONNECT_RETRY_MAX_SECONDS = 300
+
+
+def is_campus_wlan_ip(wlan_ip):
+    """判断 WLAN IPv4 是否落在校园网直连无线网段 10.200.0.0/16。"""
+    if not wlan_ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(str(wlan_ip).strip())
+    except ValueError:
+        return False
+    return addr.version == 4 and addr in CAMPUS_WLAN_NETWORK
+
+
+def _matches_campus_wlan_name(name, target):
+    if not name or not target:
+        return False
+    if name == target:
+        return True
+    return re.match(rf"^{re.escape(target)}\s+\d+$", name) is not None
+
+
+def is_campus_wlan(wlan_detail, wlan_profile, wlan_ip=None):
+    """判断当前 WLAN 关联是否属于目标校园网配置。
+
+    名称匹配兼容 Windows 数字后缀（精确相等或 `<profile> <纯数字>`），
+    不匹配 i-NAU-Guest、i-NAU-2、i-NAU 2abc 等相似第三方 SSID；
+    SSID 与 Profile 均为空时才允许用校园网无线网段辅助识别。
+    """
+    detail = wlan_detail or {}
+    target = str(wlan_profile or "").strip()
+    ssid = str(detail.get("ssid") or "").strip()
+    profile = str(detail.get("profile") or "").strip()
+    if _matches_campus_wlan_name(ssid, target):
+        return True
+    if _matches_campus_wlan_name(profile, target):
+        return True
+    if not ssid and not profile:
+        return is_campus_wlan_ip(wlan_ip)
+    return False
+
+
 def get_wlan_detail(wlan_name="WLAN"):
     """解析当前连接无线网卡的详细状态、BSSID、信道、信号及协商速率"""
     res = {
@@ -873,9 +920,11 @@ def check_portal_online(portal_ip, local_ip, bind_source=True, settings=None):
 
     api_base = portal_api_base(settings)
     src = local_ip if bind_source else None
+    account = str((settings or {}).get("USERNAME") or "").strip() or None
 
     try:
-        online, row, reason = nau_core.is_online(local_ip, api_base=api_base, source_ip=src)
+        online, row, reason = nau_core.is_online(
+            local_ip, api_base=api_base, source_ip=src, account=account)
     except _TRANSPORT_ERRORS as exc:
         # 传输层失败：明确标记为"查询失败"，交给主循环的容错分支处理
         return QUERY_ERROR, None, "online_list 传输失败: %s" % exc
@@ -1201,6 +1250,8 @@ class WindowsFailoverController:
         self.wired_fail_cycles = 0
         self.released_wlan_ip = None
         self._last_wlan_ip = None
+        self.disconnect_fail_count = 0
+        self.disconnect_retry_at = None
         self.wlan_degraded_cycles = 0
         self.last_reassociate_time = 0
         self.daily_reassociate_count = 0
@@ -1218,6 +1269,73 @@ class WindowsFailoverController:
         if self.wlan_detail_fn is not None:
             return self.wlan_detail_fn()
         return get_wlan_detail(self.settings.get("WLAN_NAME", "WLAN"))
+
+    def _reset_disconnect_backoff(self):
+        self.disconnect_fail_count = 0
+        self.disconnect_retry_at = None
+
+    def _disconnect_in_backoff(self):
+        return (self.disconnect_retry_at is not None
+                and self.now_fn() < self.disconnect_retry_at)
+
+    def _record_disconnect_failure(self, reason):
+        self.disconnect_fail_count += 1
+        delay = min(
+            DISCONNECT_RETRY_BASE_SECONDS * (2 ** max(0, self.disconnect_fail_count - 1)),
+            DISCONNECT_RETRY_MAX_SECONDS)
+        self.disconnect_retry_at = self.now_fn() + delay
+        self.logger("WARN", "%s，进入退避重试（第 %d 次失败，%ds 后重试）" % (
+            reason, self.disconnect_fail_count, delay))
+
+    def _wlan_still_connected(self, wlan_name):
+        """复核 WLAN 断开结果：任一可用来源显式报 connected 即视为未断开。
+
+        单测可能只注入 adapter_fn 或只注入 wlan_detail_fn；此时只使用已注入来源，
+        避免调用未 mock 的真实系统探测污染结果。
+        """
+        adapter_connected = False
+        detail_connected = False
+        injected = self.adapter_fn is not None or self.wlan_detail_fn is not None
+        if self.adapter_fn is not None or not injected:
+            try:
+                wlan_info = (self._adapters() or {}).get(wlan_name) or {}
+                adapter_connected = wlan_info.get("state") == "connected"
+            except Exception as exc:
+                # 读取异常不能当作已确认断开，按仍连接进入退避重试
+                self.logger("WARN", "复核 WLAN 适配器状态异常: %s" % exc)
+                adapter_connected = True
+        if self.wlan_detail_fn is not None or not injected:
+            try:
+                detail = self._wlan_detail() or {}
+                detail_connected = detail.get("connected") is True
+            except Exception as exc:
+                self.logger("WARN", "复核 WLAN 详情异常: %s" % exc)
+                detail_connected = True
+        return adapter_connected or detail_connected
+
+    def _disconnect_wlan_when_wired_healthy(self, wlan_name, wlan_profile,
+                                            eth_ip, detect_url):
+        if self._disconnect_in_backoff():
+            self.logger("INFO", "WLAN 断开处于退避期，本轮跳过重复执行")
+            return
+        if not bool((self.disconnect_fn or disconnect_wlan)()):
+            self._record_disconnect_failure("WLAN 断开命令失败")
+            return
+        self.sleep_fn(1)
+        if self._wlan_still_connected(wlan_name):
+            self._record_disconnect_failure("WLAN 断开命令返回成功但接口仍保持连接")
+            return
+        self._reset_disconnect_backoff()
+        self.logger("INFO", "WLAN 已确认断开")
+        probe = self.probe_fn or check_external_probe
+        probe_ok, probe_msg = probe(detect_url, source_ip=eth_ip, timeout=5)
+        if probe_ok:
+            self.logger("INFO", "WLAN 断开后有线路由外网探针正常: %s" % probe_msg)
+            return
+        self.logger("WARN", "WLAN 断开后有线路由外网探针失败，回滚重连 %s: %s" % (
+            wlan_profile, probe_msg))
+        (self.connect_fn or connect_wlan)(wlan_profile)
+        self.wired_healthy_cycles = 0
 
     def _evaluate(self, portal_ip, local_ip, detect_url, settings):
         return (self.evaluate_fn or evaluate_link_state)(
@@ -1252,12 +1370,16 @@ class WindowsFailoverController:
         self.logger("ERROR", "%s 门户登录失败: %s" % (channel, message))
         return False, message
 
-    def _release_wlan_session(self, settings, wlan_name, wlan_info, curr_ssid=None):
+    def _release_wlan_session(self, settings, wlan_name, wlan_info, curr_ssid=None,
+                              wlan_detail=None):
         if not settings.get("RELEASE_WLAN_SESSION_ON_WIRED_HEALTHY", True):
             return
-        if curr_ssid and curr_ssid != settings["WLAN_PROFILE"]:
-            return
         wlan_ip = str((wlan_info or {}).get("ip") or "")
+        detail = wlan_detail if isinstance(wlan_detail, dict) else {"ssid": curr_ssid}
+        if curr_ssid and not detail.get("ssid"):
+            detail = dict(detail, ssid=curr_ssid)
+        if not is_campus_wlan(detail, settings.get("WLAN_PROFILE", ""), wlan_ip):
+            return
         if not wlan_ip or nau_core is None or nau_core._is_nat_private_ip(wlan_ip):
             return
         if wlan_ip == self.released_wlan_ip:
@@ -1351,6 +1473,9 @@ class WindowsFailoverController:
         if current_wlan_ip != self._last_wlan_ip:
             self.released_wlan_ip = None
             self._last_wlan_ip = current_wlan_ip
+            self._reset_disconnect_backoff()
+        if wlan_info.get("state") != "connected":
+            self._reset_disconnect_backoff()
 
         wired_healthy = False
         degraded_pending = False
@@ -1375,7 +1500,6 @@ class WindowsFailoverController:
         if degraded_pending:
             self._degraded_pending = True
             self.wired_is_healthy = wired_healthy
-            self.wired_healthy_cycles = 0
             return self._step_result(wired_healthy)
 
         if wired_healthy:
@@ -1390,28 +1514,25 @@ class WindowsFailoverController:
             self._cleanup(eth_name, eth_info["ip"], settings)
             wlan_detail = self._wlan_detail()
             curr_ssid = wlan_detail.get("ssid")
+            wlan_ip = str((wlan_info or {}).get("ip") or "")
             stable_target = max(1, int(settings.get("WIRED_STABLE_CYCLES", 2) or 2))
             if self.wired_healthy_cycles <= stable_target or self.wired_healthy_cycles % 20 == 0:
                 self.logger("INFO", "WIRED OK (ip=%s, stable_cycles=%d/%d)" % (
                     eth_info["ip"], self.wired_healthy_cycles, stable_target))
             if self.wired_healthy_cycles >= stable_target:
-                self._release_wlan_session(settings, wlan_name, wlan_info, curr_ssid)
+                self._release_wlan_session(settings, wlan_name, wlan_info, curr_ssid,
+                                           wlan_detail=wlan_detail)
                 if settings.get("DISCONNECT_WLAN_WHEN_WIRED_HEALTHY", False):
                     may_disconnect = (settings.get("ALLOW_OVERRIDE_OTHER_SSID", False)
-                                      or (bool(curr_ssid) and curr_ssid == wlan_profile))
+                                      or is_campus_wlan(wlan_detail, wlan_profile, wlan_ip))
                     if wlan_info.get("state") == "connected" and may_disconnect:
-                        (self.disconnect_fn or disconnect_wlan)()
-                        self.sleep_fn(1)
-                        probe = self.probe_fn or check_external_probe
-                        probe_ok, _msg = probe(
-                            detect_url, source_ip=eth_info["ip"], timeout=5)
-                        if not probe_ok:
-                            (self.connect_fn or connect_wlan)(wlan_profile)
-                            self.wired_healthy_cycles = 0
+                        self._disconnect_wlan_when_wired_healthy(
+                            wlan_name, wlan_profile, eth_info["ip"], detect_url)
             return self._step_result(True)
 
         self.wired_is_healthy = False
         self.wired_healthy_cycles = 0
+        self._reset_disconnect_backoff()
         if settings.get("MANAGE_ROUTE_METRIC", True):
             if eth_info.get("state") == "connected" and eth_info.get("ip"):
                 self._metric(eth_name, eth_info, 80)
@@ -1421,10 +1542,13 @@ class WindowsFailoverController:
         wlan_detail = self._wlan_detail()
         curr_ssid = wlan_detail.get("ssid")
         wlan_connected = bool(wlan_detail.get("connected"))
-        if (wlan_connected and not curr_ssid
+        wlan_ip = str((wlan_info or {}).get("ip") or "")
+        is_campus = is_campus_wlan(wlan_detail, wlan_profile, wlan_ip)
+        known_name = (str(wlan_detail.get("ssid") or "").strip()
+                      or str(wlan_detail.get("profile") or "").strip())
+        if (wlan_connected and not is_campus and not known_name
                 and not settings.get("ALLOW_OVERRIDE_OTHER_SSID", False)):
             self._wlan_dhcp_retries = 0
-            wlan_ip = (wlan_info or {}).get("ip")
             if wlan_info.get("state") == "connected" and wlan_ip:
                 probe = self.probe_fn or check_external_probe
                 probe_ok, probe_msg = probe(detect_url, source_ip=wlan_ip)
@@ -1436,10 +1560,9 @@ class WindowsFailoverController:
             self.logger("WARN", "当前 Wi-Fi 已连接但 SSID 未知，仅探测并保持等待")
             return self._step_result(False)
 
-        if (wlan_connected and curr_ssid and curr_ssid != wlan_profile
+        if (wlan_connected and not is_campus and known_name
                 and not settings.get("ALLOW_OVERRIDE_OTHER_SSID", False)):
             self._wlan_dhcp_retries = 0
-            wlan_ip = (wlan_info or {}).get("ip")
             if wlan_info.get("state") == "connected" and wlan_ip:
                 probe = self.probe_fn or check_external_probe
                 probe_ok, probe_msg = probe(detect_url, source_ip=wlan_ip)
@@ -1447,7 +1570,7 @@ class WindowsFailoverController:
                     self.released_wlan_ip = None
                     self.guard.mark_healthy("wlan")
                     self.logger("INFO", "尊重用户当前 Wi-Fi %s，外网已连通: %s" % (
-                        curr_ssid, probe_msg))
+                        known_name, probe_msg))
                     return self._step_result(True)
                 if nau_core is not None and nau_core._is_nat_private_ip(wlan_ip):
                     portal_check = self.portal_check_fn or check_portal_online
@@ -1457,10 +1580,10 @@ class WindowsFailoverController:
                         ok, _msg = self._login_channel("wlan", portal_ip, wlan_ip, settings)
                         return self._step_result(ok)
                 self.logger("WARN", "用户当前 Wi-Fi %s 不通且不是可登录的路由器内网，保持等待: %s" % (
-                    curr_ssid or "未知", probe_msg))
+                    known_name or "未知", probe_msg))
             return self._step_result(False)
 
-        if not wlan_connected or curr_ssid != wlan_profile:
+        if not wlan_connected or not is_campus:
             self._wlan_dhcp_retries += 1
             self._waiting_wlan_dhcp = True
             (self.connect_fn or connect_wlan)(wlan_profile)

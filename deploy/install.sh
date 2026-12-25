@@ -6,6 +6,7 @@
 #   sudo ./deploy/install.sh                                  # 从脚本所在仓库目录安装 (开发/scp 目录场景)
 #   sudo ./deploy/install.sh nau-autologin-1.0.0-linux.tar.gz # 从 CI Release 包安装
 #   sudo ./deploy/install.sh <源> --user <运行用户>            # 指定守护进程运行用户 (默认取 SUDO_USER)
+#   sudo ./deploy/install.sh --allow-missing-deps            # 显式允许认证依赖缺失 (仅保活)
 #
 # 目录布局:
 #   /opt/nau-autologin/releases/<ver>/   各版本完整解包
@@ -14,9 +15,9 @@
 #
 # 模块契约: 必需模块清单以 deploy.yml 的 required_paths 为准, 缺失即中止安装;
 #           deploy.yml 缺失时回退到本脚本内置清单 (两者必须同步维护)。
-# 依赖策略: 保活守护 (linux/nau_keepalive.py + nau_core.py) 为纯标准库实现;
-#           仅 CAS 自动登录 (nau_auth.py) 需要 requirements.txt 里的第三方库,
-#           因此 venv/依赖安装失败只告警, 绝不中止安装。
+# 依赖策略: 保活守护与 nau_core 为纯标准库实现；存在 requirements.txt 或 vendor
+#           时 --check-deps 为硬门禁，失败触发回滚。纯标准库降级允许安装，但会
+#           明确列出缺失认证依赖；--allow-missing-deps 可显式跳过硬门禁。
 #
 # 幂等性: 重复执行安全; 配置/凭据/单元只在缺失时写入; 升级仅切换软链。
 # ========================================================
@@ -58,8 +59,10 @@ read_required_paths_from_deploy_yml() {
 # ---------- 参数解析 ----------
 SRC=""
 APP_USER="${SUDO_USER:-}"
+ALLOW_MISSING_DEPS=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    --allow-missing-deps) ALLOW_MISSING_DEPS=1; shift ;;
     --user)    [ $# -ge 2 ] || die "--user 需要参数"; APP_USER="$2"; shift 2 ;;
     --user=*)  APP_USER="${1#*=}"; shift ;;
     -h|--help) grep '^#' "$0" | tail -n +2 | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -161,12 +164,14 @@ chown -R "$APP_USER:$APP_GROUP" "$APP_DIR"
 # 保活守护与 nau_core 均为纯标准库实现, 仅 CAS 自动登录 (nau_auth) 需要第三方库,
 # 因此 venv 创建或依赖安装失败时降级为系统 python3 继续安装, 只提示 CAS 登录不可用。
 PY="$(command -v python3)"
+VENV_OK=0
 if [ -f "$REL/requirements.txt" ]; then
   log "检测到 requirements.txt, 尝试创建 venv 并安装 CAS 登录依赖 (需 python3-venv)"
   if python3 -m venv "$REL/.venv" >/dev/null 2>&1; then
     if "$REL/.venv/bin/pip" install --upgrade pip >/dev/null 2>&1 \
        && "$REL/.venv/bin/pip" install -r "$REL/requirements.txt"; then
       PY="$REL/.venv/bin/python3"
+      VENV_OK=1
       log "依赖安装完成, 使用 venv 解释器: $PY"
     else
       warn "依赖安装失败, 已丢弃 venv 并改用系统 python3"
@@ -191,6 +196,26 @@ LNK="$APP_DIR/.current.new"
 ln -sfn "$REL" "$LNK"
 mv -Tf "$LNK" "$APP_DIR/current"
 log "current -> $(readlink "$APP_DIR/current")"
+
+# vendor 可由 Python 入口自动探测；同时传给安装健康检查，模拟服务环境。
+VENDOR_DIR=""
+if [ -d "$REL/vendor" ]; then
+  VENDOR_DIR="$REL/vendor"
+elif [ -d "$APP_DIR/current/vendor" ]; then
+  VENDOR_DIR="$APP_DIR/current/vendor"
+fi
+if [ -n "$VENDOR_DIR" ]; then
+  export PYTHONPATH="$VENDOR_DIR${PYTHONPATH:+:$PYTHONPATH}"
+  log "已检测到 vendor 依赖目录: $VENDOR_DIR"
+else
+  log "未检测到 vendor，使用 venv 或系统 Python 的依赖"
+fi
+# 仅在 venv 实际安装成功或检测到 vendor 目录时启用硬门禁；
+# venv 创建/安装失败且无 vendor 时沿用纯标准库降级语义（告警但不阻断安装）。
+DEPS_REQUIRED=0
+if [ "$ALLOW_MISSING_DEPS" -eq 0 ] && { [ "$VENV_OK" -eq 1 ] || [ -n "$VENDOR_DIR" ]; }; then
+  DEPS_REQUIRED=1
+fi
 
 # ---------- 4. 写配置与凭据 (只写缺失项, 永不覆盖) ----------
 mkdir -p "$CFG_DIR"
@@ -223,8 +248,23 @@ sleep 3
 HEALTH_OK=1
 systemctl is-active --quiet "$SERVICE_NAME" || HEALTH_OK=0
 if [ "$HEALTH_OK" -eq 1 ]; then
+  if runuser -u "$APP_USER" -- env HOME="$USER_HOME" NAU_CONFIG_DIR="$CFG_DIR" \
+      PYTHONPATH="${PYTHONPATH:-}" \
+      "$PY" "$REL/linux/nau_keepalive.py" --check-deps; then
+    log "认证依赖自检通过"
+  else
+    if [ "$DEPS_REQUIRED" -eq 1 ]; then
+      warn "认证依赖自检失败，触发安装回滚 (可用 --allow-missing-deps 显式降级)"
+      HEALTH_OK=0
+    else
+      warn "纯标准库降级模式: 认证依赖缺失，自动登录不可用；请补装 requirements.txt 或 vendor"
+    fi
+  fi
+fi
+if [ "$HEALTH_OK" -eq 1 ]; then
   log "服务已 active, 以 $APP_USER 运行单轮检测 (--once, 在 i-NAU 网内会真实登录一次)..."
-  if runuser -u "$APP_USER" -- env HOME="$USER_HOME" \
+  if runuser -u "$APP_USER" -- env HOME="$USER_HOME" NAU_CONFIG_DIR="$CFG_DIR" \
+      PYTHONPATH="${PYTHONPATH:-}" \
       "$PY" "$REL/linux/nau_keepalive.py" --once; then
     log "单轮检测通过: 外网连通或门户登录成功"
   else
@@ -232,7 +272,7 @@ if [ "$HEALTH_OK" -eq 1 ]; then
   fi
   log "安装完成: journalctl -u $SERVICE_NAME -f 查看实时日志"
 else
-  warn "服务未进入 active 状态, 最近日志:"
+  warn "服务健康检查未通过, 最近日志:"
   journalctl -u "$SERVICE_NAME" -n 30 --no-pager || true
   if [ -n "$PREV_REL" ] && [ -d "$PREV_REL" ] && [ "$PREV_REL" != "$REL" ]; then
     warn "自动回滚到上一版本: $PREV_REL"
@@ -246,6 +286,10 @@ else
       die "回滚后服务仍异常, 请排查: journalctl -u $SERVICE_NAME -e"
     fi
   else
+    warn "首次安装健康检查失败，停止并禁用服务并清理 current 软链"
+    systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+    systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+    rm -f "$APP_DIR/current"
     die "无上一版本可回滚, 请排查: journalctl -u $SERVICE_NAME -e"
   fi
 fi

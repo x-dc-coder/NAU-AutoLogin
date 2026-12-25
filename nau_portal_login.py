@@ -69,7 +69,7 @@ def _check_status(cfg, source_ip, quiet):
         return 1
 
     try:
-        online, row, reason = is_online(probe_ip, source_ip=probe_ip)
+        online, row, reason = is_online(probe_ip, source_ip=probe_ip, account=cfg.username)
     except Exception as exc:
         # 查询失败与"未在线"必须区分开：这里统一按失败处理并说明
         if not quiet:

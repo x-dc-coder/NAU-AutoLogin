@@ -60,7 +60,12 @@ wired_stable_cycles = 2
 auto_failback = true
 
 # 联动系统默认路由 metric，确保主备切换后整机流量真正走当前通道
-# 需要修改路由的权限（root 或相应 CAP_NET_ADMIN）
+# 需要 CAP_NET_ADMIN（模板 systemd 单元已声明，无需 root）；权限不足时告警并
+# 降级为仅按源 IP 绑定探测/认证，整机默认出口不会切换。
+# 同一网卡多条默认路由保留最低 metric 网关；非受管网卡（tailscale0/eth1 等，含无 via
+# 点对点默认路由）存在 <= 主/备 metric 的默认路由时会输出竞争告警（无 metric 按 0）。
+# 注意：dhcpcd / NetworkManager 租约续期可能会按原配置回写 metric，建议在 NetworkManager
+# 中固定 ipv4.route-metric 或将 primary_route_metric 设为低于 DHCP 默认值。
 manage_route_metric = true
 primary_route_metric = 100
 backup_route_metric = 600

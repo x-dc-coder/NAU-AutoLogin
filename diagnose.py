@@ -535,7 +535,7 @@ def fetch_account_sessions(portal_api, username):
     return list(rows or []), ""
 
 
-def check_link_online(portal_api, local_ip):
+def check_link_online(portal_api, local_ip, account=None):
     """
     按源 IP 判活 (需求 4 / 需求 8 / F10)。
     source_ip 必须显式传入本网卡 IP：online_list 是按请求来源 IP 反查的，
@@ -546,7 +546,8 @@ def check_link_online(portal_api, local_ip):
         return "查询失败", "nau_core 不可用 (%s)" % IMPORT_ERRORS.get("nau_core", "未知原因")
     try:
         online, row, reason = NAU_CORE.is_online(local_ip, api_base=portal_api,
-                                                 source_ip=local_ip, timeout=8)
+                                                 source_ip=local_ip, timeout=8,
+                                                 account=account)
     except Exception as exc:
         # 传输层异常必须与"未在线"区分，否则又会得出假结论
         return "查询失败", "%s: %s" % (type(exc).__name__, exc)
@@ -809,18 +810,18 @@ def section_sessions_and_probe(ctx):
     tested = False
     if eth_ip:
         tested = True
-        _report_link("有线链路", portal_api, detect_url, eth_ip)
+        _report_link("有线链路", portal_api, detect_url, eth_ip, username)
     if wlan_ip:
         tested = True
-        _report_link("无线链路", portal_api, detect_url, wlan_ip)
+        _report_link("无线链路", portal_api, detect_url, wlan_ip, username)
     if not tested:
         print("有线与无线均无 IPv4 地址，无法按源 IP 判活，本节判活与探针跳过。")
 
 
-def _report_link(label, portal_api, detect_url, local_ip):
+def _report_link(label, portal_api, detect_url, local_ip, account=None):
     """单条链路的判活 + 探针结论；两处调用各自独立 try/except，互不牵连"""
     try:
-        online_state, online_msg = check_link_online(portal_api, local_ip)
+        online_state, online_msg = check_link_online(portal_api, local_ip, account=account)
     except Exception as exc:
         online_state, online_msg = "查询失败", "%s: %s" % (type(exc).__name__, exc)
 

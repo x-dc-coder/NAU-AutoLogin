@@ -528,3 +528,400 @@ def test_load_settings_uses_safe_failover_defaults(mod, monkeypatch, tmp_path):
     assert settings["RELEASE_WLAN_SESSION_ON_WIRED_HEALTHY"] is True
     assert settings["MAX_LOGINS_PER_WINDOW"] == 3
     assert settings["LOGIN_JITTER_SECONDS"] == 3.0
+
+
+@pytest.mark.parametrize("detail", [
+    {"ssid": "i-NAU"},
+    {"ssid": " i-NAU "},
+    {"ssid": "i-NAU 2"},
+    {"ssid": "i-NAU 3"},
+    {"profile": "i-NAU 2"},
+    {"ssid": None, "profile": "i-NAU 3"},
+])
+def test_is_campus_wlan_matches_target_and_numeric_suffix(mod, detail):
+    assert mod.is_campus_wlan(detail, "i-NAU") is True
+
+
+@pytest.mark.parametrize("detail", [
+    {"ssid": "OnePlus 13"},
+    {"profile": "MyHotspot"},
+    {"ssid": "i-NAU-Guest", "profile": "i-NAU-Guest"},
+    {"ssid": "i-NAU-Hotspot"},
+    {"ssid": "i-NAU 2abc"},
+    {"ssid": "i-NAU-2"},
+])
+def test_is_campus_wlan_rejects_similar_third_party_names(mod, detail):
+    assert mod.is_campus_wlan(detail, "i-NAU", "10.200.1.5") is False
+
+
+@pytest.mark.parametrize("detail,wlan_ip,expected", [
+    ({"ssid": None, "profile": None}, "10.200.0.1", True),
+    ({"ssid": "", "profile": " "}, "10.200.255.254", True),
+    ({"ssid": None}, "192.168.1.5", False),
+    ({"ssid": None}, "10.201.0.1", False),
+    ({"ssid": None}, None, False),
+])
+def test_is_campus_wlan_uses_campus_ip_only_when_name_unknown(mod, detail, wlan_ip, expected):
+    assert mod.is_campus_wlan(detail, "i-NAU", wlan_ip) is expected
+
+
+@pytest.mark.parametrize("detail", [
+    {"connected": True, "ssid": "i-NAU 3"},
+    {"connected": True, "ssid": None, "profile": "i-NAU 2"},
+])
+def test_wired_stable_releases_and_disconnects_numeric_suffix_profile(mod, monkeypatch, detail):
+    adapters = {
+        "以太网 2": {"state": "connected", "ip": "10.0.0.2"},
+        "WLAN": {"state": "connected", "ip": "10.200.1.5"},
+    }
+    state = {"disconnected": False}
+    logout_calls = []
+    disconnect_calls = []
+    monkeypatch.setattr(
+        mod.nau_core, "logout",
+        lambda *args, **kwargs: logout_calls.append((args, kwargs)) or (True, "ok"))
+
+    def wlan_detail():
+        if state["disconnected"]:
+            return {"connected": False, "ssid": None, "profile": None}
+        return dict(detail)
+
+    def disconnect():
+        disconnect_calls.append(1)
+        state["disconnected"] = True
+        adapters["WLAN"] = {"state": "disconnected", "ip": None}
+        return True
+
+    controller = mod.WindowsFailoverController(
+        adapter_fn=lambda: adapters,
+        wlan_detail_fn=wlan_detail,
+        evaluate_fn=lambda *_a, **_kw: (mod.LINK_HEALTHY, "ok"),
+        portal_check_fn=lambda *_a, **_kw: (
+            mod.SESSION_ACTIVE, {"online_mac": "aabbccddeeff"}, "online"),
+        mac_fn=lambda _name: "aabbccddeeff",
+        disconnect_fn=disconnect,
+        probe_fn=lambda *_a, **_kw: (True, "204"),
+        metric_fn=lambda *_a: None, cleanup_fn=lambda *_a: None,
+        sleep_fn=lambda _d: None, logger=lambda *_a: None)
+    settings = _settings(mod, WIRED_STABLE_CYCLES=1,
+                         DISCONNECT_WLAN_WHEN_WIRED_HEALTHY=True)
+    assert controller.step(settings) is True
+    assert len(logout_calls) == 1
+    assert logout_calls[0][0] == ("10.200.1.5", "aabbccddeeff")
+    assert disconnect_calls == [1]
+
+
+@pytest.mark.parametrize("ssid", [
+    "i-NAU-Guest", "i-NAU-Hotspot", "i-NAU-2", "i-NAU 2abc",
+])
+def test_wired_healthy_skips_disconnect_for_similar_third_party_ssid(mod, ssid):
+    adapters = {
+        "以太网 2": {"state": "connected", "ip": "10.0.0.2"},
+        "WLAN": {"state": "connected", "ip": "10.200.1.5"},
+    }
+    controller = mod.WindowsFailoverController(
+        adapter_fn=lambda: adapters,
+        wlan_detail_fn=lambda: {"connected": True, "ssid": ssid, "profile": ssid},
+        evaluate_fn=lambda *_a, **_kw: (mod.LINK_HEALTHY, "ok"),
+        portal_check_fn=lambda *_a, **_kw: pytest.fail("相似第三方 SSID 不得进入释放复核"),
+        disconnect_fn=lambda: pytest.fail("相似第三方 SSID 不得被断开"),
+        metric_fn=lambda *_a: None, cleanup_fn=lambda *_a: None,
+        sleep_fn=lambda _d: None, logger=lambda *_a: None)
+    settings = _settings(mod, WIRED_STABLE_CYCLES=1,
+                         DISCONNECT_WLAN_WHEN_WIRED_HEALTHY=True)
+    assert controller.step(settings) is True
+
+
+@pytest.mark.parametrize("detail", [
+    {"connected": True, "ssid": "i-NAU 3"},
+    {"connected": True, "ssid": None, "profile": "i-NAU 2"},
+])
+def test_controller_wireless_fallback_treats_numeric_suffix_as_campus(mod, detail):
+    adapters = {
+        "以太网 2": {"state": "disconnected", "ip": None},
+        "WLAN": {"state": "connected", "ip": "10.200.1.5"},
+    }
+    evaluate_ips = []
+    login_calls = []
+    controller = mod.WindowsFailoverController(
+        adapter_fn=lambda: adapters,
+        wlan_detail_fn=lambda: dict(detail),
+        evaluate_fn=lambda _portal, ip, *_a, **_kw: (
+            evaluate_ips.append(ip) or mod.LINK_NEED_LOGIN, "offline"),
+        login_fn=lambda _portal, ip, *_a, **_kw: (
+            login_calls.append(ip) or True, "ok"),
+        probe_fn=lambda *_a, **_kw: pytest.fail("数字后缀校园网配置不得按第三方热点探测"),
+        connect_fn=lambda _profile: pytest.fail("已连接校园网配置时不得重连"),
+        metric_fn=lambda *_a: None, cleanup_fn=lambda *_a: None,
+        sleep_fn=lambda _d: None, logger=lambda *_a: None)
+    assert controller.step(_settings(mod)) is True
+    assert evaluate_ips == ["10.200.1.5"]
+    assert login_calls == ["10.200.1.5"]
+
+
+def test_controller_unknown_ssid_with_campus_wlan_ip_uses_campus_auth(mod):
+    adapters = {
+        "以太网 2": {"state": "disconnected", "ip": None},
+        "WLAN": {"state": "connected", "ip": "10.200.10.20"},
+    }
+    evaluate_ips = []
+    login_calls = []
+    controller = mod.WindowsFailoverController(
+        adapter_fn=lambda: adapters,
+        wlan_detail_fn=lambda: {"connected": True, "ssid": None, "profile": None},
+        evaluate_fn=lambda _portal, ip, *_a, **_kw: (
+            evaluate_ips.append(ip) or mod.LINK_NEED_LOGIN, "offline"),
+        login_fn=lambda _portal, ip, *_a, **_kw: (
+            login_calls.append(ip) or True, "ok"),
+        probe_fn=lambda *_a, **_kw: pytest.fail("校园网无线网段不得按未知 SSID 仅探测"),
+        connect_fn=lambda _profile: pytest.fail("已连接校园网无线网段时不得重连"),
+        metric_fn=lambda *_a: None, cleanup_fn=lambda *_a: None,
+        sleep_fn=lambda _d: None, logger=lambda *_a: None)
+    assert controller.step(_settings(mod)) is True
+    assert evaluate_ips == ["10.200.10.20"]
+    assert login_calls == ["10.200.10.20"]
+
+
+def test_controller_disconnect_failure_logs_warn_and_backs_off(mod):
+    now = [100.0]
+    adapters = {
+        "以太网 2": {"state": "connected", "ip": "10.0.0.2"},
+        "WLAN": {"state": "connected", "ip": "10.200.1.5"},
+    }
+    disconnect_calls = []
+    logs = []
+    probes = []
+    controller = mod.WindowsFailoverController(
+        adapter_fn=lambda: adapters,
+        wlan_detail_fn=lambda: {"connected": True, "ssid": "i-NAU"},
+        evaluate_fn=lambda *_a, **_kw: (mod.LINK_HEALTHY, "ok"),
+        disconnect_fn=lambda: disconnect_calls.append(1) or False,
+        probe_fn=lambda *args, **kwargs: probes.append((args, kwargs)) or (True, "204"),
+        now_fn=lambda: now[0],
+        metric_fn=lambda *_a: None, cleanup_fn=lambda *_a: None,
+        sleep_fn=lambda _d: None, logger=lambda *args: logs.append(args))
+    settings = _settings(
+        mod, WIRED_STABLE_CYCLES=1,
+        RELEASE_WLAN_SESSION_ON_WIRED_HEALTHY=False,
+        DISCONNECT_WLAN_WHEN_WIRED_HEALTHY=True)
+    assert controller.step(settings) is True
+    assert disconnect_calls == [1]
+    assert any(level == "WARN" and "断开" in msg and "失败" in msg
+               for level, msg in logs)
+    now[0] += 1
+    assert controller.step(settings) is True
+    assert disconnect_calls == [1]
+    now[0] += 300
+    assert controller.step(settings) is True
+    assert disconnect_calls == [1, 1]
+    assert probes == []
+
+
+@pytest.mark.parametrize("adapter_after,detail_after", [
+    ("connected", False),
+    ("disconnected", True),
+])
+def test_controller_disconnect_success_but_still_connected_warns_and_backs_off(
+        mod, adapter_after, detail_after):
+    now = [50.0]
+    adapters = {
+        "以太网 2": {"state": "connected", "ip": "10.0.0.2"},
+        "WLAN": {"state": "connected", "ip": "10.200.1.5"},
+    }
+    disconnect_calls = []
+    logs = []
+    sleeps = []
+    probes = []
+
+    def disconnect():
+        disconnect_calls.append(1)
+        adapters["WLAN"] = {
+            "state": adapter_after,
+            "ip": "10.200.1.5" if adapter_after == "connected" else None,
+        }
+        return True
+
+    controller = mod.WindowsFailoverController(
+        adapter_fn=lambda: adapters,
+        wlan_detail_fn=lambda: {"connected": detail_after, "ssid": "i-NAU"},
+        evaluate_fn=lambda *_a, **_kw: (mod.LINK_HEALTHY, "ok"),
+        disconnect_fn=disconnect,
+        probe_fn=lambda *args, **kwargs: probes.append((args, kwargs)) or (True, "204"),
+        now_fn=lambda: now[0],
+        metric_fn=lambda *_a: None, cleanup_fn=lambda *_a: None,
+        sleep_fn=lambda delay: sleeps.append(delay),
+        logger=lambda *args: logs.append(args))
+    settings = _settings(
+        mod, WIRED_STABLE_CYCLES=1,
+        RELEASE_WLAN_SESSION_ON_WIRED_HEALTHY=False,
+        DISCONNECT_WLAN_WHEN_WIRED_HEALTHY=True)
+
+    assert controller.step(settings) is True
+    assert disconnect_calls == [1]
+    assert sleeps == [1]
+    assert probes == []
+    assert any(level == "WARN" and "断开" in msg and "仍保持连接" in msg
+               for level, msg in logs)
+
+    if adapter_after == "disconnected":
+        # 仅 wlan_detail 仍报 connected 时也需按未断开进入退避；下轮恢复网卡连接验证退避跳过。
+        adapters["WLAN"] = {"state": "connected", "ip": "10.200.1.5"}
+    now[0] += 1
+    assert controller.step(settings) is True
+    assert disconnect_calls == [1]
+    now[0] += 300
+    assert controller.step(settings) is True
+    assert disconnect_calls == [1, 1]
+
+
+def test_controller_confirmed_disconnect_logs_info_and_probe_failure_rolls_back(mod):
+    adapters = {
+        "以太网 2": {"state": "connected", "ip": "10.0.0.2"},
+        "WLAN": {"state": "connected", "ip": "10.200.1.5"},
+    }
+    state = {"disconnected": False}
+    disconnect_calls = []
+    connect_calls = []
+    probes = []
+    logs = []
+
+    def wlan_detail():
+        if state["disconnected"]:
+            return {"connected": False, "ssid": None, "profile": None}
+        return {"connected": True, "ssid": "i-NAU"}
+
+    def disconnect():
+        disconnect_calls.append(1)
+        state["disconnected"] = True
+        adapters["WLAN"] = {"state": "disconnected", "ip": None}
+        return True
+
+    controller = mod.WindowsFailoverController(
+        adapter_fn=lambda: adapters,
+        wlan_detail_fn=wlan_detail,
+        evaluate_fn=lambda *_a, **_kw: (mod.LINK_HEALTHY, "ok"),
+        disconnect_fn=disconnect,
+        probe_fn=lambda *args, **kwargs: (
+            probes.append((args, kwargs)) or (False, "probe down")),
+        connect_fn=lambda profile: (connect_calls.append(profile) or True),
+        metric_fn=lambda *_a: None, cleanup_fn=lambda *_a: None,
+        sleep_fn=lambda _d: None, logger=lambda *args: logs.append(args))
+    settings = _settings(
+        mod, WIRED_STABLE_CYCLES=1,
+        RELEASE_WLAN_SESSION_ON_WIRED_HEALTHY=False,
+        DISCONNECT_WLAN_WHEN_WIRED_HEALTHY=True)
+
+    assert controller.step(settings) is True
+    assert disconnect_calls == [1]
+    assert len(probes) == 1
+    args, kwargs = probes[0]
+    assert args == (settings["DETECT_URL"],)
+    assert kwargs == {"source_ip": "10.0.0.2", "timeout": 5}
+    assert connect_calls == ["i-NAU"]
+    assert controller.wired_healthy_cycles == 0
+    assert any(level == "INFO" and "断开" in msg and "确认" in msg
+               for level, msg in logs)
+
+
+def test_controller_disconnect_backoff_resets_after_wired_inactive(mod):
+    now = [0.0]
+    adapters = {
+        "以太网 2": {"state": "connected", "ip": "10.0.0.2"},
+        "WLAN": {"state": "connected", "ip": "10.200.1.5"},
+    }
+    disconnect_calls = []
+    logs = []
+    controller = mod.WindowsFailoverController(
+        adapter_fn=lambda: adapters,
+        wlan_detail_fn=lambda: {"connected": True, "ssid": "i-NAU"},
+        evaluate_fn=lambda *_a, **_kw: (mod.LINK_HEALTHY, "ok"),
+        disconnect_fn=lambda: disconnect_calls.append(1) or False,
+        probe_fn=lambda *_a, **_kw: (True, "204"),
+        now_fn=lambda: now[0],
+        metric_fn=lambda *_a: None, cleanup_fn=lambda *_a: None,
+        sleep_fn=lambda _d: None, logger=lambda *args: logs.append(args))
+    settings = _settings(
+        mod, WIRED_STABLE_CYCLES=1,
+        RELEASE_WLAN_SESSION_ON_WIRED_HEALTHY=False,
+        DISCONNECT_WLAN_WHEN_WIRED_HEALTHY=True)
+
+    assert controller.step(settings) is True
+    assert disconnect_calls == [1]
+    assert any(level == "WARN" and "断开" in msg and "失败" in msg
+               for level, msg in logs)
+
+    adapters["以太网 2"] = {"state": "disconnected", "ip": None}
+    assert controller.step(settings) is True
+    adapters["以太网 2"] = {"state": "connected", "ip": "10.0.0.2"}
+    assert controller.step(settings) is True
+    assert disconnect_calls == [1, 1]
+
+
+def test_controller_degraded_pending_preserves_wired_healthy_cycles(mod):
+    adapters = {
+        "以太网 2": {"state": "connected", "ip": "10.0.0.2"},
+        "WLAN": {"state": "connected", "ip": "10.200.1.5"},
+    }
+    wired_states = iter([
+        mod.LINK_HEALTHY, mod.LINK_DNS_DEGRADED, mod.LINK_HEALTHY,
+    ])
+    disconnect_calls = []
+
+    def evaluate(_portal, ip, *_args, **_kwargs):
+        if ip == "10.0.0.2":
+            return next(wired_states), "fake"
+        return mod.LINK_HEALTHY, "fake"
+
+    controller = mod.WindowsFailoverController(
+        adapter_fn=lambda: adapters,
+        wlan_detail_fn=lambda: {"connected": True, "ssid": "i-NAU"},
+        evaluate_fn=evaluate,
+        disconnect_fn=lambda: disconnect_calls.append(1) or True,
+        probe_fn=lambda *_a, **_kw: (True, "204"),
+        metric_fn=lambda *_a: None, cleanup_fn=lambda *_a: None,
+        sleep_fn=lambda _d: None, logger=lambda *_a: None)
+    settings = _settings(
+        mod, WIRED_STABLE_CYCLES=2,
+        RELEASE_WLAN_SESSION_ON_WIRED_HEALTHY=False,
+        DISCONNECT_WLAN_WHEN_WIRED_HEALTHY=True)
+
+    assert controller.step(settings) is True
+    assert controller.wired_healthy_cycles == 1
+    assert controller.step(settings) is True
+    assert controller._degraded_pending is True
+    assert controller.wired_healthy_cycles == 1
+    assert disconnect_calls == []
+    assert controller.step(settings) is True
+    assert controller.wired_healthy_cycles == 2
+    assert disconnect_calls == [1]
+
+
+def test_check_portal_online_passes_account_for_nat_target(mod, monkeypatch):
+    import json
+
+    def make_transport(user_account):
+        row = {
+            "online_ip": "10.100.104.133",
+            "online_mac": "aabbccddeeff",
+            "user_account": user_account,
+        }
+        body = "cb(" + json.dumps({"result": 1, "total": 1, "list": [row]}) + ")"
+        return lambda *_a, **_kw: (200, body, "")
+
+    orig_http_get = mod.nau_core.http_get
+    try:
+        monkeypatch.setattr(mod.nau_core, "http_get", make_transport("my-user"))
+        state_own, row_own, _reason = mod.check_portal_online(
+            "10.255.252.12", "192.168.220.10",
+            bind_source=True, settings=_settings(mod, USERNAME="my-user"))
+        assert state_own == mod.SESSION_ACTIVE
+        assert row_own and row_own["online_ip"] == "10.100.104.133"
+
+        monkeypatch.setattr(mod.nau_core, "http_get", make_transport("other-user"))
+        state_other, row_other, _reason2 = mod.check_portal_online(
+            "10.255.252.12", "192.168.220.10",
+            bind_source=True, settings=_settings(mod, USERNAME="my-user"))
+        assert state_other == mod.NO_SESSION
+        assert row_other is None
+    finally:
+        monkeypatch.setattr(mod.nau_core, "http_get", orig_http_get)

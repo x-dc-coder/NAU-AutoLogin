@@ -198,7 +198,7 @@ def test_captcha_retry_refetches_token_each_attempt(monkeypatch):
     _patch_auth_deps(monkeypatch)
     monkeypatch.setattr(nau_auth, '_local_ip_for', lambda ip: '10.0.0.9', raising=False)
     monkeypatch.setattr(nau_auth, '_local_ipv6_for', lambda ip: '', raising=False)
-    monkeypatch.setattr(nau_auth, '_is_online', lambda ip, p: (True, 'ok'), raising=False)
+    monkeypatch.setattr(nau_auth, '_is_online', lambda ip, p, **kw: (True, 'ok'), raising=False)
 
     fake = FakeCasSession(succeed_on_attempt=3)
     cfg = nau_auth.AuthConfig(username='u', password='p', max_captcha_retry=5)
@@ -219,7 +219,7 @@ def test_captcha_retry_fails_fast_when_token_never_rotates(monkeypatch):
     _patch_auth_deps(monkeypatch)
     monkeypatch.setattr(nau_auth, '_local_ip_for', lambda ip: '10.0.0.9', raising=False)
     monkeypatch.setattr(nau_auth, '_local_ipv6_for', lambda ip: '', raising=False)
-    monkeypatch.setattr(nau_auth, '_is_online', lambda ip, p: (True, 'ok'), raising=False)
+    monkeypatch.setattr(nau_auth, '_is_online', lambda ip, p, **kw: (True, 'ok'), raising=False)
 
     fake = FakeCasSession(succeed_on_attempt=99)
     cfg = nau_auth.AuthConfig(username='u', password='p', max_captcha_retry=3)
@@ -236,7 +236,7 @@ def test_login_records_attempts(monkeypatch):
     _patch_auth_deps(monkeypatch)
     monkeypatch.setattr(nau_auth, '_local_ip_for', lambda ip: '10.0.0.9', raising=False)
     monkeypatch.setattr(nau_auth, '_local_ipv6_for', lambda ip: '', raising=False)
-    monkeypatch.setattr(nau_auth, '_is_online', lambda ip, p: (True, 'ok'), raising=False)
+    monkeypatch.setattr(nau_auth, '_is_online', lambda ip, p, **kw: (True, 'ok'), raising=False)
 
     fake = FakeCasSession(succeed_on_attempt=99)
     cfg = nau_auth.AuthConfig(username='u', password='p', max_captcha_retry=2)
@@ -257,7 +257,7 @@ def test_ensure_online_short_circuits_when_online(monkeypatch):
     """已在线时不应触发登录。"""
     import nau_auth
     monkeypatch.setattr(nau_auth, '_is_online',
-                        lambda ip, p: (True, 'ok'), raising=False)
+                        lambda ip, p, **kw: (True, 'ok'), raising=False)
     called = []
     monkeypatch.setattr(nau_auth, 'login',
                         lambda *a, **kw: called.append(1), raising=False)
@@ -362,7 +362,7 @@ def test_nat_login_uses_wan_state_ip_but_binds_online_check_to_private_ip(monkey
                         lambda ip: '2001:db8::20', raising=False)
     online_calls = []
 
-    def check_online(ip, *, source_ip=None):
+    def check_online(ip, *, source_ip=None, account=None):
         online_calls.append((ip, source_ip))
         return True, None, 'ok'
 
@@ -516,6 +516,23 @@ def test_campus_dns_fallback_normalizes_service_port(monkeypatch, port, expected
     with nau_auth._campus_dns_fallback('cas.nau.edu.cn'):
         rows = socket.getaddrinfo('cas.nau.edu.cn', port)
     assert rows[0][4] == ('10.200.3.4', expected)
+
+
+def test_auth_nat_verification_passes_username(monkeypatch):
+    import nau_auth
+    import nau_core
+    seen = []
+
+    def fake_online(ip, **kwargs):
+        seen.append((ip, kwargs))
+        return True, {}, "ok"
+
+    monkeypatch.setattr(nau_core, "is_online", fake_online)
+    assert nau_auth._is_online(
+        "10.100.104.68", "10.255.252.12", source_ip="192.168.2.20",
+        account="20261225") == (True, "ok")
+    assert seen[0][1]["account"] == "20261225"
+    assert seen[0][1]["source_ip"] == "192.168.2.20"
 
 
 def test_campus_dns_fallback_rejects_ipv6_and_unknown_service(monkeypatch):

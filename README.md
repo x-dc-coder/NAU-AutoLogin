@@ -22,9 +22,10 @@ NAU-AutoLogin 是专为南京审计大学（NAU）校园网环境打造的高稳
    - 外部命令均显式注入 `CREATE_NO_WINDOW` 与 `SW_HIDE`；
    - 基于 Local 命名互斥体实现单实例锁，多开自动退出；
    - 标准库自动日志轮转（默认 5MB），防日志无限增长。
-5. **免管理员权限**：
+5. **常规运行免管理员权限**：
    - 自启动注册至当前用户注册表 `HKCU:\Software\Microsoft\Windows\CurrentVersion\Run`；
-   - WLAN 连接断开、网络查询等全流程普通用户权限均可执行。
+   - 常规保活、WLAN 连接断开与网络查询使用普通用户权限即可；
+   - 开启 `manage_route_metric = true` 动态调整 Windows IPv4 接口 metric 需要管理员权限，无管理员权限时自动告警并降级。
 
 ---
 
@@ -254,7 +255,7 @@ python "$env:USERPROFILE\.nau-autologin\sessions.py" -w
 与 Windows 守护**共用同一份实现**，没有第二套认证逻辑。`nau_core` 与守护进程为纯标准库，
 仅 `nau_auth` 的 CAS 登录需要 `requirements.txt` 中的第三方库。
 
-Linux 双通道只做基于源 IP 绑定的故障转移与自动回切，不修改路由或防火墙规则。AP 优选、托盘/单实例互斥体与 `sessions.py` 移植仍属于其他平台场景。
+Linux 双通道默认执行基于源 IP 绑定的故障转移与自动回切。开启 `[failover] manage_route_metric = true` 时，还会通过 `ip route replace` 联动调整主/备通道默认路由 metric，需要 `CAP_NET_ADMIN`（模板单元已声明）；关闭该项时仅做源 IP 绑定。程序不修改防火墙规则。AP 优选、托盘/单实例互斥体与 `sessions.py` 移植仍属于其他平台场景。
 
 ### 双通道故障转移（可选，默认关闭）
 
@@ -280,10 +281,11 @@ max_ban_cooldown_seconds = 3600
 - 主通道留空时继承 `[portal] iface` / `NAU_IFACE`。所有配置键均可用 `NAU_FAILOVER_*` 环境变量覆盖，例如 `NAU_FAILOVER_BACKUP_IFACE`。
 - 通道 IPv4 只从指定网卡读取并排除虚拟地址；探针、`online_list` 复核、CAS 登录全部绑定当前通道源 IP。IPv6 补测也绑定同网卡 IPv6，没有同网卡 IPv6 时跳过补测。
 - 外网探测失败先用 `online_list` 复核：门户在线判为 `UPSTREAM_DEGRADED`，不重复登录，连续达到 `fail_threshold` 才切换。断链连续达到 `link_fail_threshold` 才切换，避免偶发失败引起震荡。
-- 登录且门户复核确认在线才记录 `门户登录成功`。CAS 取票成功但连续复核离线达到 `auth_fail_threshold` 时判为通道封禁，立即切换；验证码等一般认证失败达到阈值后进入冷却。10 分钟内最多 5 次外层登录调用。
+- 登录且门户复核确认在线才记录 `门户登录成功`。CAS 取票成功但连续复核离线达到 `auth_fail_threshold` 时判为通道封禁，立即切换；验证码等一般认证失败达到阈值后进入冷却。10 分钟内最多 4 次外层登录调用。
 - 冷却与封禁采用指数退避，分别受 `max_cooldown_seconds` / `max_ban_cooldown_seconds` 限制，到期前不参与候选或回切。
 - 开启 `auto_failback` 时，主通道连续健康 `wired_stable_cycles` 轮后试切换，备通道保持 `ACTIVE`；试切换失败时主通道冷却/封禁，备通道继续工作。关闭回切后主通道恢复为 `STANDBY`，仅在备通道故障时切换。
 - 状态全部保存在内存中，兼容 `ProtectHome=read-only`，不写 `$HOME` 状态文件。`--once` 任一通道健康或登录成功返回 0，全部失败返回 1。
+- 路由管理会保留每块网卡当前最低 metric 的默认网关并清理其余旧条目；检测到 `tailscale0`、`eth1` 等非受管网卡（含无 `via` 点对点默认路由）的默认路由 metric 低于或等于主/备通道时分别输出出口竞争告警（无显式 metric 按 0 处理）。缺少 `CAP_NET_ADMIN` 时明确告警：整机默认出口未切换，仅降级为按源 IP 绑定探测/认证。若系统由 `dhcpcd` / `NetworkManager` 管理 DHCP 租约，建议固定其 `ipv4.route-metric` 以避免续租时回写覆盖。
 - `[failover]` 缺失、`enabled=false`、主/备网卡缺失或相同、`use_proxy=true` 时安全回退单通道并记录日志。Windows 专用键会被忽略并记录 WARN。单通道 `[portal] iface` / `NAU_IFACE` 行为保持不变。
 
 ### 认证方式（统一 CAS OAuth）
@@ -294,6 +296,8 @@ Windows 与 Linux 共用同一套认证实现，**没有**后端分支可选，�
 |---|---|---|
 | 认证 | `nau_auth.login(cfg, source_ip=...)` | CAS 统一身份认证 → eportal OAuth 授权，AES-CBC 加密密码 + 验证码 OCR |
 | 判活 | `nau_core.is_online(ip, source_ip=...)` | 以 `online_list` 按来源 IP 反查为唯一依据 |
+
+NAT 私网目标（`192.168.0.0/16`、`172.16.0.0/12`）不能仅凭 `total` 判在线：必须存在有效 `online_ip` 记录，并匹配 `account` 或 `expected_wan_ip`；两者同时提供时必须同时满足。校园网 `10.0.0.0/8` 直连目标仍要求 IP 精确匹配。
 
 旧的 `drcom`（`POST /drcom/login`）与 `legacy`（`POST /api/portal/v1/login`）明文登录分支已**彻底删除**：
 它们既不绑源 IP，也无法区分“账号在线”与“本出口在线”，在多设备场景下会误判。
@@ -319,18 +323,21 @@ deploy/install.sh 已内置版本门禁，低于 3.8 会在**安装第一步**�
 ### 依赖安装的两种做法
 
 **做法 A：venv（默认，需要 python3-venv）** —— install.sh 会自动尝试建 venv 并安装
-requirements.txt。依赖安装失败只告警不中断：保活与判活是纯标准库，缺依赖仍能运行，
-仅 CAS 自动登录不可用。
+requirements.txt。存在 requirements.txt 或 vendor 时，安装后的 `--check-deps` 是硬门禁，
+失败会触发回滚或非零退出，避免“服务 Running 但无法登录”。纯标准库降级模式会明确列出
+缺失依赖并提示自动登录不可用；也可用 `--allow-missing-deps` 显式跳过硬门禁。
 
 **做法 B：--target 预置到 vendor（apt 源被校园门户拦截时的替代方案）** ——
-gpu220 采用此法，systemd 单元里以 PYTHONPATH 注入：
+gpu220 采用此法。Python 入口会自动探测版本目录的 `vendor/`，安装脚本也会设置
+`PYTHONPATH`，systemd 模板同样声明该路径：
 
 ```bash
 # 1) 把依赖装进版本目录下的 vendor（不需要 venv / ensurepip）
-pip3 install --target /opt/nau-autologin/current/vendor -r requirements.txt
+pip3 install --target /opt/nau-autologin/releases/<ver>/vendor -r requirements.txt
 
-# 2) systemd 单元加一行环境变量
-Environment=PYTHONPATH=/opt/nau-autologin/current/vendor
+# 2) 以服务用户显式检查（不会读取账号配置）
+sudo -u pi /usr/bin/python3 \
+  /opt/nau-autologin/current/linux/nau_keepalive.py --check-deps
 ```
 
 对应单元片段（gpu220 实际使用，见 systemctl cat nau-autologin）：
@@ -351,6 +358,29 @@ PrivateTmp=true
 
 > 注意：vendor 里的 .pth / .dist-info 与 requirements.txt 版本必须一致；
 > 升级依赖时先清空 vendor 再重装，避免残留旧版本被优先导入。
+
+### DynamicUser 与只读沙箱契约
+
+`--check-deps` 显式检查 `requests`、`Crypto.Cipher.AES`、`PIL.Image`、`ddddocr`、
+`onnxruntime`、`cv2`，逐项输出状态，全部可用返回 0，任一缺失返回 1。单/双通道守护启动时
+也会汇报认证依赖，缺失会立即输出 ERROR/WARN，不会等到重试 15 次才失败。
+
+配置目录优先级为：`--config` > `NAU_CONFIG_DIR` > `CONFIGURATION_DIRECTORY` > 脚本目录/仓库根 >
+~/.nau-autologin`。`.env` 还会优先搜索 `CREDENTIALS_DIRECTORY`。`Path.home()` 在
+`DynamicUser=yes` / `ProtectHome=yes` 下不可用时安全跳过，不会令守护崩溃。
+
+模板通过 `StateDirectory=nau-autologin`、`CacheDirectory=nau-autologin`、
+`XDG_CACHE_HOME=/var/cache/nau-autologin` 为 OCR/ONNX 提供可写缓存。若启用
+`DynamicUser=yes` 与 `ProtectHome=yes`，删除 `User=`，改用
+`ConfigurationDirectory=nau-autologin` 提供 `/etc/nau-autologin/{config.ini,.env}`，并设置
+`NAU_CONFIG_DIR=/etc/nau-autologin`；不要依赖家目录。
+
+### 树莓派主路由与 NAT 下 Windows 客户端共存
+
+树莓派作为主路由时，在 `[failover]` 配置有线/无线通道与 `CAP_NET_ADMIN`，推荐
+`login_jitter_seconds = 3`，避免两端同时抢认证。NAT 下的 Windows 客户端推荐设置
+`wired_auth_mode = standby`，礼让主路由先认证，并开启
+`disconnect_wlan_when_wired_healthy = true` 收敛无线兜底。
 ### 1. 文件与目录约定
 
 | 路径 | 说明 |
@@ -358,7 +388,7 @@ PrivateTmp=true
 | `linux/nau_keepalive.py` | 守护入口：探测 → CAS 登录 → 保活；仅在掉线分支才登录，登录结果以 `nau_core.is_online()` 复核 |
 | `linux/config.ini.example` | 配置模板：`portal_ip` / `check_interval` / 探测 URL / `use_proxy` / `max_captcha_retry` |
 | `deploy/nau-autologin.service` | systemd 单元模板（`Restart=always`、`WantedBy=multi-user.target`，由安装脚本渲染） |
-| `deploy/install.sh` | 幂等安装/升级：解包 → **契约校验**（`deploy.yml` 的 `required_paths`，缺失即中止）→ venv（可选，失败仅告警）→ 写配置 → `systemctl restart` → 健康检查 |
+| `deploy/install.sh` | 幂等安装/升级：解包 → **契约校验**（`deploy.yml` 的 `required_paths`，缺失即中止）→ venv/vendor → 写配置 → `systemctl restart` → `--check-deps` 与单轮健康检查 |
 | `/opt/nau-autologin/releases/<ver>/` | 各版本完整解包 |
 | `/opt/nau-autologin/current` | 指向当前版本的软链（原子切换，健康检查失败自动回滚） |
 | `~/.nau-autologin/{config.ini,.env}` | 配置与凭据落位（跨版本保留，安装脚本永不覆盖） |
@@ -377,7 +407,9 @@ nano ~/.nau-autologin/.env                  # 填 NAU_USERNAME / NAU_PASSWORD
 sudo ~/NAU-AutoLogin/deploy/install.sh --user pi
 ```
 
-安装脚本健康检查会以运行用户执行 `nau_keepalive.py --once` 单轮检测：在 i-NAU 网内会真实登录一次；不在网内属预期（报 WARN 不影响安装）。
+安装脚本健康检查会先以运行用户和实际服务环境执行 `nau_keepalive.py --check-deps`，再执行
+`--once` 单轮检测：在 i-NAU 网内会真实登录一次；不在网内属预期（报 WARN 不影响安装）。
+依赖自检在 requirements/vendor 模式失败会触发回滚。
 
 ### 3. 服务运维
 
