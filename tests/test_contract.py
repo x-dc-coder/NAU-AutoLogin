@@ -192,8 +192,38 @@ def test_linux_service_and_install_contracts():
 
 
 def test_install_sh_syntax():
+    import shutil
     import subprocess
-    result = subprocess.run(['bash', '-n'],
+    import pytest
+
+    bash = None
+    if sys.platform != 'win32':
+        bash = shutil.which('bash')
+    else:
+        candidates = []
+        for directory in os.environ.get('PATH', '').split(os.pathsep):
+            if not directory:
+                continue
+            for name in ('bash.exe', 'bash'):
+                cand = os.path.join(directory, name)
+                if os.path.isfile(cand):
+                    candidates.append(cand)
+        candidates.extend([
+            r'C:\Program Files\Git\bin\bash.exe',
+            r'C:\Program Files\Git\usr\bin\bash.exe',
+        ])
+        for cand in candidates:
+            lower = cand.lower()
+            if 'system32' in lower or 'windowsapps' in lower:
+                continue
+            if os.path.isfile(cand):
+                bash = cand
+                break
+
+    if not bash:
+        pytest.skip('当前环境未找到可用的非 WSL bash，由 Linux CI 覆盖 bash -n')
+
+    result = subprocess.run([bash, '-n'],
                             input=read('deploy/install.sh').replace('\r\n', '\n').encode('utf-8'),
                             capture_output=True)
     assert result.returncode == 0, result.stderr.decode('utf-8', 'replace')

@@ -1,28 +1,69 @@
 name: Release
+
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: '目标版本号（例如 v0.2.0 或 v0.2.0-rc.1）'
+        required: true
+        type: string
+      dry_run:
+        description: '仅预演生成 Release Notes，不写入远端'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: release-${{ inputs.tag_name || github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
+  pull-requests: read
+  issues: read
 
 jobs:
-  build:
+  release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Validate Version
+        id: version
+        env:
+          RAW_VERSION: ${{ inputs.tag_name || github.ref_name }}
+        run: |
+          if ! printf '%s' "$RAW_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::版本号必须符合 SemVer 格式（例如 v0.2.0 或 v0.2.0-rc.1），当前为: $RAW_VERSION"
+            exit 1
+          fi
+          echo "tag=$RAW_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: 打包 linux 部署包（git archive 精选路径）
+        env:
+          VER: ${{ steps.version.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          VER="${{ github.ref_name }}"
-          TAR="nau-autologin-${VER}-linux.tar.gz"
+          mkdir -p dist
+          TAR="dist/nau-autologin-${VER}-linux.tar.gz"
+          ARCHIVE_REF="HEAD"
+          if [ "$EVENT_NAME" = "push" ]; then
+            ARCHIVE_REF="$VER"
+          fi
           # deploy.yml 必须随包发布：契约预检要求包内存在 deploy.yml，
           # 且 pi 侧 apply-update.sh 靠它做 contract-check（缺省会跳过校验）。
           # 注意：这里的路径清单必须覆盖 deploy.yml 的 contract.required_paths，
           # 否则包能在 CI 打包成功，却在树莓派上被 install.sh 的模块校验拦下。
           # 运行期模块：nau_core.py（门户/判活核心）、nau_auth.py（CAS 认证）是
           # 守护的硬依赖，nau_portal_login.py 提供同能力的 CLI 入口，均在清单内。
-          git archive --format=tar.gz -o "$TAR" "$VER" \
+          git archive --format=tar.gz -o "$TAR" "$ARCHIVE_REF" \
             -- session_manager.py sessions.py nau_core.py nau_auth.py \
                nau_portal_login.py diagnose.py \
                linux deploy deploy.yml .env.example README.md requirements.txt
@@ -30,19 +71,20 @@ jobs:
           echo "TAR_NAME=$TAR" >> "$GITHUB_ENV"
 
       - name: 契约预检（deploy.yml 完整性 + 包结构 + tag 格式）
+        env:
+          VER: ${{ steps.version.outputs.tag }}
         run: |
           python3 - <<'CHECK'
-          import re, sys, tarfile, os
+          import os, re, tarfile
           tar = os.environ["TAR_NAME"]
-          assert re.match(r"^v\d+\.\d+\.\d+$", os.environ.get("GITHUB_REF_NAME", "")), "tag 必须是 vX.Y.Z"
+          ver = os.environ.get("VER", "")
+          assert re.match(r"^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$", ver), f"tag 必须是 SemVer: {ver}"
           assert os.path.exists("deploy.yml"), "缺少 deploy.yml"
           # 必须与 deploy.yml 的 contract.required_paths 保持同步；
           # 少了 nau_core.py / nau_auth.py 会让 CI 全绿而安装必挂（历史缺陷 D1）。
           need = ["session_manager.py", "nau_core.py", "nau_auth.py",
                   "linux/nau_keepalive.py", "linux/config.ini.example",
                   ".env.example", "deploy.yml"]
-          # 交叉校验：把 deploy.yml 里声明的 required_paths 也读出来一起比对，
-          # 防止两处清单各自漂移。
           try:
               import yaml as _yaml
               with open("deploy.yml", encoding="utf-8") as fh:
@@ -51,30 +93,56 @@ jobs:
                   if extra not in need:
                       need.append(extra)
           except Exception:
-              # 没有 pyyaml 时退回硬编码清单（上面的 need 已覆盖必需项）
               pass
           with tarfile.open(tar) as t:
               names = t.getnames()
           missing = [f for f in need if not any(n == f or n.endswith("/" + f) for n in names)]
           assert not missing, f"包缺少必需文件: {missing}"
-          print("契约预检通过 ✓")
+          print("契约预检通过")
           CHECK
 
-      - uses: actions/upload-artifact@v4
+      - name: Publish with Kataribe
+        id: kataribe
+        # 使用 v0.1.0-rc.4 预发布 tag 直接拉取校验后的预编译二进制，免 Go 工具链编译；
+        # 未配置 BAMBOO_LLM_API_KEY 时自动降级为内置中文模板。
+        uses: bamboo-services/kataribe-action@v0.1.0-rc.4
         with:
-          name: linux-package
-          path: nau-autologin-*-linux.tar.gz
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_mode: release
+          prerelease: auto
+          check_version: 'false'
+          language: zh-CN
+          llm_api_key: ${{ secrets.BAMBOO_LLM_API_KEY }}
+          llm_base_url: ${{ vars.BAMBOO_LLM_BASE_URL || 'https://api.openai.com/v1' }}
+          llm_model: ${{ vars.BAMBOO_LLM_MODEL || 'gpt-4o-mini' }}
+          dry_run: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && 'true' || 'false' }}
+          categories: |
+            新特性: feat,feature
+            缺陷修复: fix,bugfix
+            性能优化: perf
+            重构改进: refactor
+            文档更新: docs
+            测试完善: test
+            构建与维护: chore,ci,build
+            其他变更: *
+          files: |
+            dist/nau-autologin-*.tar.gz
 
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: linux-package
-
-      - name: 创建 GitHub Release 并附加部署包
-        uses: softprops/action-gh-release@v2
-        with:
-          files: nau-autologin-*-linux.tar.gz
-          generate_release_notes: true
+      - name: Write Release Summary
+        if: always() && steps.kataribe.outputs.description != ''
+        env:
+          RELEASE_TAG: ${{ steps.kataribe.outputs.tag_name }}
+          PREV_TAG: ${{ steps.kataribe.outputs.previous_tag }}
+          RELEASE_URL: ${{ steps.kataribe.outputs.release_url }}
+          NOTES: ${{ steps.kataribe.outputs.description }}
+        run: |
+          {
+            echo "## Kataribe 发布摘要（${RELEASE_TAG}）"
+            echo ""
+            echo "- 对比基线：\`${PREV_TAG:-<none>}\`"
+            if [ -n "$RELEASE_URL" ]; then
+              echo "- Release 链接：${RELEASE_URL}"
+            fi
+            echo ""
+            printf '%s\n' "$NOTES"
+          } >> "$GITHUB_STEP_SUMMARY"
