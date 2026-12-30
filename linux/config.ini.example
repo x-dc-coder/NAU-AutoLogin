@@ -15,7 +15,12 @@ portal_ip = 10.255.252.12
 # 保活/检测周期（秒）: 断网后按该周期重试登录, 登录失败时指数退避 (上限 300s)
 check_interval = 30
 
-# 外网 204 探针地址: 超时或被 302 劫持到门户即判定掉线 (环境变量 NAU_DETECT_URL 可覆盖)
+# 多点独立外网真实探针（逗号/换行分隔，环境变量 NAU_DETECT_URLS 可覆盖）
+# 强制绕开代理直连（ProxyHandler({}) + 绑源 IP）；任一端点返回真实 204/非劫持 200 即判通，
+# 所有 IPv4 端点均失败（且 IPv6 补测也失败）才判定本轮探测失败，避免单点抖动造成误重登。
+detect_urls = http://connect.rom.miui.com/generate_204, http://cp.cloudflare.com/generate_204
+
+# 兼容旧单值外网 204 探针地址（仅在未配置 detect_urls 时生效；环境变量 NAU_DETECT_URL 可覆盖）
 detect_url = http://connect.rom.miui.com/generate_204
 
 # IPv6 备用探针: 仅在上面 v4 探针失败时补测一次 (环境变量 NAU_DETECT_URL_V6 可覆盖)
@@ -54,6 +59,16 @@ check_interval = 30
 fail_threshold = 2
 link_fail_threshold = 2
 auth_fail_threshold = 2
+# 单通道守护循环连续探测失败防抖阈值（--once 单轮检测不受影响）
+probe_fail_threshold = 3
+
+# 滑动窗口防死循环与显式 CIRCUIT_OPEN 熔断冷却（秒）
+# 10 分钟窗口内最多允许 4 次认证、2 次通道切换；超限进入 CIRCUIT_OPEN 静默冷却，
+# 停止自动重认证与切网，仅在冷却到期或检测到物理链路/IP 恢复事件时单次探测恢复。
+login_window_seconds = 600
+max_logins_per_window = 4
+max_switches_per_window = 2
+circuit_open_seconds = 600
 
 # 主通道连续健康多少轮后自动回切；关闭回切时主通道恢复后保持 STANDBY
 wired_stable_cycles = 2

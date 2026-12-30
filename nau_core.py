@@ -48,6 +48,11 @@ __all__ = [
     "DEFAULT_AC_IP",
     "DEFAULT_AC_NAME",
     "DEFAULT_CAMPUS_DNS",
+    "DEFAULT_DETECT_URL",
+    "DEFAULT_DETECT_URLS",
+    "parse_detect_urls",
+    "mask_account",
+    "resolve_channel_credentials",
     "PortalError",
     "TransportError",
     "PortalRejected",
@@ -80,6 +85,96 @@ DEFAULT_PORTAL_API = "http://10.255.252.12:803/eportal/portal/"
 DEFAULT_AC_IP = "10.255.255.22"
 DEFAULT_AC_NAME = "bras"
 DEFAULT_CAMPUS_DNS = ("172.17.188.22", "172.17.188.23")
+DEFAULT_DETECT_URL = "http://connect.rom.miui.com/generate_204"
+# 默认至少提供 2 个独立可信外部 HTTP 204 端点，用于交叉核验避免单点抖动误判
+DEFAULT_DETECT_URLS = (
+    "http://connect.rom.miui.com/generate_204",
+    "http://cp.cloudflare.com/generate_204",
+)
+
+
+def parse_detect_urls(raw_urls=None, legacy_url="", default_urls=DEFAULT_DETECT_URLS):
+    """解析多点外网探针 URL 列表（纯标准库，支持逗号/分号/换行分隔并保持顺序去重）。
+
+    优先级:
+      1. 显式传入的 raw_urls（非空时直接使用）
+      2. 仅显式配置单值 legacy_url 时返回 (legacy_url,)，保证旧配置与单测向后兼容
+      3. 均未配置时回落 default_urls（至少 2 个独立可信外部 HTTP 204 端点）
+    """
+    candidates = []
+    if isinstance(raw_urls, (list, tuple, set)):
+        for item in raw_urls:
+            if item is None:
+                continue
+            for part in re.split(r"[,;\r\n]+", str(item)):
+                cleaned = part.strip()
+                if cleaned and cleaned not in candidates:
+                    candidates.append(cleaned)
+    elif raw_urls is not None:
+        text = str(raw_urls).strip()
+        if text:
+            for part in re.split(r"[,;\r\n]+", text):
+                cleaned = part.strip()
+                if cleaned and cleaned not in candidates:
+                    candidates.append(cleaned)
+    if candidates:
+        return tuple(candidates)
+
+    single = str(legacy_url or "").strip()
+    if single:
+        return (single,)
+
+    fallback = []
+    for item in (default_urls or (DEFAULT_DETECT_URL,)):
+        cleaned = str(item or "").strip()
+        if cleaned and cleaned not in fallback:
+            fallback.append(cleaned)
+    return tuple(fallback)
+
+
+def mask_account(account):
+    """对校园网账号做日志脱敏（例如 202612345 -> 20***45），绝不泄露完整账号。"""
+    text = str(account or "").strip()
+    if not text:
+        return "<未配置>"
+    if len(text) <= 2:
+        return "***"
+    if len(text) <= 4:
+        return text[0] + "***"
+    return text[:2] + "***" + text[-2:]
+
+
+def resolve_channel_credentials(primary_username, primary_password,
+                                wlan_username="", wlan_password="",
+                                channel="default"):
+    """按通道解析有效认证凭据，返回 (username, password, is_dedicated, warning)。
+
+    规则:
+      * channel != "wlan" 时直接返回主账号 (primary_username, primary_password, False, "")。
+      * channel == "wlan" 时:
+        - NAU_WLAN_USERNAME 与 NAU_WLAN_PASSWORD 均非空 -> 使用独立无线凭据 (is_dedicated=True)。
+        - 仅配置其中一项 -> 输出告警并回退主账号，绝不拿账号 B 配密码 A 发请求。
+        - 均为空 -> 无缝回退主账号（100% 向后兼容）。
+    """
+    p_user = str(primary_username or "").strip()
+    p_pass = str(primary_password or "").strip()
+    ch = str(channel or "default").strip().lower()
+    if ch not in ("wlan", "wifi"):
+        return p_user, p_pass, False, ""
+
+    w_user = str(wlan_username or "").strip()
+    w_pass = str(wlan_password or "").strip()
+    if w_user and w_pass:
+        return w_user, w_pass, True, ""
+    if bool(w_user) != bool(w_pass):
+        return (
+            p_user,
+            p_pass,
+            False,
+            "检测到无线独立凭据配置不完整（仅配置了 NAU_WLAN_USERNAME 或 NAU_WLAN_PASSWORD 之一），"
+            "已安全回退主账号，绝不混用账号与密码",
+        )
+    return p_user, p_pass, False, ""
 
 DEFAULT_TIMEOUT = 8
 USER_AGENT = "NAU-AutoLogin/3.0 (nau_core)"
@@ -1144,8 +1239,16 @@ def is_online(ip, *, api_base=DEFAULT_PORTAL_API, source_ip=None, timeout=DEFAUL
 
     for row in rows:
         if _ip_equal(row.get("online_ip"), target):
-            return True, row, "%s 命中目标 %s (session=%s)" % (
-                base_reason, target, row.get("online_session"))
+            row_account = str(row.get("user_account") or "").strip()
+            expected_account = str(account or "").strip()
+            acct_note = ""
+            if row_account and expected_account and row_account.casefold() != expected_account.casefold():
+                acct_note = " account=%s(与预期 %s 不同)" % (
+                    mask_account(row_account), mask_account(expected_account))
+            elif row_account:
+                acct_note = " account=%s" % mask_account(row_account)
+            return True, row, "%s 命中目标 %s (session=%s)%s" % (
+                base_reason, target, row.get("online_session"), acct_note)
 
     # 家用路由器 NAT 后，门户按请求来源反查并返回 WAN 地址，而不是本机私网 IP。
     # 仅对 RFC1918 私网目标放宽，且必须有账号或预期 WAN 证据；空记录绝不代表在线。
@@ -1322,13 +1425,42 @@ def _default_logger(level, message):
         pass
 
 
+def _state_entry_key(adapter_key, account=""):
+    """构造按 (adapter_key, account) 隔离的 state.json 存储键。"""
+    key = str(adapter_key or "").strip()
+    acct = str(account or "").strip()
+    if not acct:
+        return key
+    return "%s::%s" % (key, acct.lower())
+
+
+def _parse_state_entry(entry):
+    """兼容 dict 与旧字符串列表两种 state.json 条目格式，返回 (previous_ip, recent_ips)。"""
+    previous_ip = ""
+    raw_recent = []
+    if isinstance(entry, dict):
+        previous_ip = str(entry.get("current_ip") or "").strip()
+        raw_recent = entry.get("recent_ips") or []
+    elif isinstance(entry, list):
+        raw_recent = entry
+
+    recent = []
+    for item in raw_recent:
+        text = str(item or "").strip()
+        if text and text not in recent:
+            recent.append(text)
+    return previous_ip, recent
+
+
 def cleanup_stale(adapter_key, current_ip, *, state_path=None,
                   api_base=DEFAULT_PORTAL_API, account="", enabled=True, recent_max=5,
                   logger=None, transport=None, timeout=DEFAULT_TIMEOUT,
-                  verify_attempts=3, verify_delay=2.0):
+                  verify_attempts=3, verify_delay=2.0, migrate_legacy=True):
     """IP 交接清理（需求 13）：只定向注销 state 里记录的历史 IP。
 
     安全约束:
+      * 历史 IP 记忆按 (adapter_key, account) 维度隔离，兼容迁移旧无账号条目；
+        独立无线账号传入 migrate_legacy=False 时绝不认领旧无主条目；
       * 当前 IP 永不进入注销列表；
       * 旧 IP 的 MAC 只能从 list_sessions() 的账号列表里查，查不到就跳过（绝不猜）；
       * 每条独立 try/except，任何失败只记日志；
@@ -1342,6 +1474,10 @@ def cleanup_stale(adapter_key, current_ip, *, state_path=None,
     if not current:
         return
 
+    acct = str(account or "").strip()
+    key = str(adapter_key or "").strip()
+    scoped_key = _state_entry_key(key, acct)
+
     path = state_path or default_state_path()
     try:
         max_ips = int(recent_max or 5)
@@ -1352,17 +1488,22 @@ def cleanup_stale(adapter_key, current_ip, *, state_path=None,
 
     try:
         state = load_state(path)
-        entry = state.get(adapter_key) or {}
-        if not isinstance(entry, dict):
-            entry = {}
+        entry = None
+        migrated_from_legacy = False
+        if scoped_key in state:
+            entry = state.get(scoped_key)
+        elif scoped_key != key and migrate_legacy and key in state:
+            legacy = state.get(key)
+            if isinstance(legacy, dict):
+                legacy_acct = str(legacy.get("account") or "").strip()
+                if not legacy_acct or legacy_acct.casefold() == acct.casefold():
+                    entry = legacy
+                    migrated_from_legacy = True
+            elif isinstance(legacy, list):
+                entry = legacy
+                migrated_from_legacy = True
 
-        recent = []
-        for item in (entry.get("recent_ips") or []):
-            text = str(item or "").strip()
-            if text and text not in recent:
-                recent.append(text)
-
-        previous_ip = str(entry.get("current_ip") or "").strip()
+        previous_ip, recent = _parse_state_entry(entry)
 
         # 稳态零 HTTP: 当前 IP 未变且没有别的历史 IP 需要善后时，直接返回。
         # 若 recent_ips 里仍留着旧 IP（上一轮查询失败 / 刻意延后一轮），继续清理，
@@ -1382,7 +1523,7 @@ def cleanup_stale(adapter_key, current_ip, *, state_path=None,
         if stale:
             rows = None
             try:
-                rows = list_sessions(api_base=api_base, account=account,
+                rows = list_sessions(api_base=api_base, account=acct,
                                      source_ip=None, timeout=timeout,
                                      transport=transport)
             except Exception as exc:
@@ -1400,7 +1541,8 @@ def cleanup_stale(adapter_key, current_ip, *, state_path=None,
                                 row = candidate
                                 break
                         if row is None:
-                            log("INFO", "[会话交接] 旧 IP %s 不在本账号在线列表，跳过" % old_ip)
+                            log("INFO", "[会话交接] 旧 IP %s 不在本账号(%s)在线列表，跳过"
+                                % (old_ip, mask_account(acct)))
                             cleared.add(old_ip)
                             continue
                         old_mac = _normalize_mac(row.get("online_mac"))
@@ -1410,15 +1552,15 @@ def cleanup_stale(adapter_key, current_ip, *, state_path=None,
                         ok, message = logout(old_ip, old_mac, api_base=api_base,
                                             source_ip=None, timeout=timeout,
                                             verify=True, transport=transport,
-                                            account=account,
+                                            account=acct,
                                             verify_attempts=verify_attempts,
                                             verify_delay=verify_delay)
                     except Exception as exc:
                         log("WARN", "[会话交接] 注销旧 IP %s 异常: %s" % (old_ip, exc))
                         continue
                     if ok:
-                        log("INFO", "[会话交接] 已定向注销旧 IP %s (%s): %s"
-                            % (old_ip, old_mac, message))
+                        log("INFO", "[会话交接] 已定向注销旧 IP %s (%s, account=%s): %s"
+                            % (old_ip, old_mac, mask_account(acct), message))
                         cleared.add(old_ip)
                     else:
                         log("WARN", "[会话交接] 旧 IP %s 注销未通过（下轮重试）: %s"
@@ -1429,11 +1571,16 @@ def cleanup_stale(adapter_key, current_ip, *, state_path=None,
             if item == current or item in cleared or item in merged:
                 continue
             merged.append(item)
-        state[adapter_key] = {
+        record = {
             "current_ip": current,
             "recent_ips": merged[:max_ips],
             "updated": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if acct:
+            record["account"] = acct
+        state[scoped_key] = record
+        if migrated_from_legacy and scoped_key != key:
+            state.pop(key, None)
         if not save_state(path, state):
             log("WARN", "[会话交接] 状态文件写入失败: %s" % path)
     except Exception as exc:

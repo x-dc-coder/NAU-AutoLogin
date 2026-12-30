@@ -438,3 +438,55 @@ def test_cas_form_fields_match_real_page():
     assert 'userNameLogin' in src, 'cllt 应为 userNameLogin（实测页面值）'
     assert 'generalLogin' in src, 'dllt 应为 generalLogin（实测页面值）'
     assert 'usernamePassword' not in src, 'usernamePassword 在登录页中不存在'
+
+
+def test_release_workflow_generates_verifies_and_publishes_sha256():
+    """回归（跨仓供应链断层）：dc-pi watcher/apply_update 强制直连拉取
+    $ASSET_URL.sha256（64 位 hex）并校验，缺失则拒绝安装；
+    release.yml 必须生成、在契约预检中校验并随 Release 上传该资产。"""
+    wf = read(os.path.join('.github', 'workflows', 'release.yml'))
+
+    # 1. 打包步骤必须生成标准 sha256sum 格式（<64-hex>  <basename>）的 .tar.gz.sha256
+    pack_match = re.search(
+        r'name:\s*打包 linux 部署包(.*?)(?:\r?\n\s*-\s*name:|\Z)',
+        wf,
+        re.DOTALL,
+    )
+    assert pack_match, 'release.yml 必须保留打包 linux 部署包步骤'
+    pack = pack_match.group(1)
+    assert re.search(r'sha256sum\s+[^\n]*>[^\n]*\.sha256', pack), \
+        'release.yml 打包步骤必须使用 sha256sum 生成 .tar.gz.sha256 摘要文件'
+    assert re.search(r'basename\s+["\']?\$\{?TAR\}?["\']?', pack), \
+        'release.yml 打包步骤必须使用 basename 写入纯文件名（不含 dist/ 前缀）'
+
+    # 2. 契约预检 Python 脚本必须校验 .sha256 存在、格式为 64 位 hex 且与 tarball 一致
+    preflight_match = re.search(
+        r'契约预检.*?<<[\'"]?CHECK[\'"]?\r?\n(.*?)\r?\n\s*CHECK',
+        wf,
+        re.DOTALL,
+    )
+    assert preflight_match, 'release.yml 必须保留契约预检 CHECK 脚本块'
+    preflight = preflight_match.group(1)
+    assert '.sha256' in preflight, '契约预检必须读取并校验 ${TAR}.sha256'
+    assert re.search(r'os\.path\.(?:exists|isfile)\([^)]*sha', preflight), \
+        '契约预检必须校验 .sha256 文件存在'
+    assert re.search(r'\^\[0-9a-fA-F\]\{64\}\$', preflight), \
+        '契约预检必须校验首字段匹配 ^[0-9a-fA-F]{64}$'
+    assert 'hashlib' in preflight and 'sha256' in preflight, \
+        '契约预检必须使用 hashlib.sha256 重新计算 tarball 摘要并比对'
+
+    # 3. Publish with Kataribe 的 files: 必须包含 dist/nau-autologin-*.tar.gz.sha256
+    kataribe_match = re.search(
+        r'name:\s*Publish with Kataribe(.*?)(?:\r?\n\s*-\s*name:|\Z)',
+        wf,
+        re.DOTALL,
+    )
+    assert kataribe_match, 'release.yml 必须保留 Publish with Kataribe 步骤'
+    kataribe = kataribe_match.group(1)
+    files_match = re.search(r'files:\s*\|\s*\r?\n((?:[ \t]+[^\r\n]+\r?\n?)+)', kataribe)
+    assert files_match, 'Publish with Kataribe 必须配置 files: 块'
+    files_lines = [ln.strip() for ln in files_match.group(1).splitlines() if ln.strip()]
+    assert 'dist/nau-autologin-*.tar.gz' in files_lines, \
+        'Publish with Kataribe files: 必须包含 dist/nau-autologin-*.tar.gz'
+    assert 'dist/nau-autologin-*.tar.gz.sha256' in files_lines, \
+        'Publish with Kataribe files: 必须包含 dist/nau-autologin-*.tar.gz.sha256'

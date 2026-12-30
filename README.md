@@ -83,6 +83,9 @@ NAU_WLAN_AC_IP=10.255.255.22
 NAU_CAS_BASE=https://cas.nau.edu.cn
 NAU_OAUTH_CLIENT_ID=1567822621675417600
 NAU_OAUTH_CALLBACK=http://10.255.252.12:801/eportal/portal/oauth/login
+# 多点独立外网真实探针（逗号分隔，强制直连绕开代理；任一通即判通）
+NAU_DETECT_URLS=http://connect.rom.miui.com/generate_204,http://cp.cloudflare.com/generate_204
+# 单值兼容键（未设置 NAU_DETECT_URLS 时生效）
 NAU_DETECT_URL=http://connect.rom.miui.com/generate_204
 
 # 代理开关：默认 0 关闭（详细说明见第八节）
@@ -280,8 +283,10 @@ max_ban_cooldown_seconds = 3600
 
 - 主通道留空时继承 `[portal] iface` / `NAU_IFACE`。所有配置键均可用 `NAU_FAILOVER_*` 环境变量覆盖，例如 `NAU_FAILOVER_BACKUP_IFACE`。
 - 通道 IPv4 只从指定网卡读取并排除虚拟地址；探针、`online_list` 复核、CAS 登录全部绑定当前通道源 IP。IPv6 补测也绑定同网卡 IPv6，没有同网卡 IPv6 时跳过补测。
-- 外网探测失败先用 `online_list` 复核：门户在线判为 `UPSTREAM_DEGRADED`，不重复登录，连续达到 `fail_threshold` 才切换。断链连续达到 `link_fail_threshold` 才切换，避免偶发失败引起震荡。
-- 登录且门户复核确认在线才记录 `门户登录成功`。CAS 取票成功但连续复核离线达到 `auth_fail_threshold` 时判为通道封禁，立即切换；验证码等一般认证失败达到阈值后进入冷却。10 分钟内最多 4 次外层登录调用。
+- 外网探测默认使用多点独立 HTTP 204 探针（`detect_urls` / `NAU_DETECT_URLS`，如 `connect.rom.miui.com/generate_204` 与 `cp.cloudflare.com/generate_204`），严格强制直连（`ProxyHandler({})` + 绑源 IP）；任一端点通过即判通，全部 IPv4 端点均失败（且 IPv6 补测亦失败）才判本轮失败。仅配置旧单值 `detect_url` / `NAU_DETECT_URL` 时完全向后兼容。
+- 外网探测失败先用 `online_list` 复核：门户在线判为 `UPSTREAM_DEGRADED`，不重复登录，连续达到 `fail_threshold` 才切换。断链连续达到 `link_fail_threshold` 才切换，单通道守护模式连续失败达到 `probe_fail_threshold`（默认 `3`；`--once` 保持单次即触发）才认证，避免偶发失败引起震荡。
+- 登录且门户复核确认在线才记录 `门户登录成功`。CAS 取票成功但连续复核离线达到 `auth_fail_threshold` 时判为通道封禁，立即切换；验证码等一般认证失败达到阈值后进入冷却。
+- 防死循环与 `CIRCUIT_OPEN` 显式熔断冷却：10 分钟滑动窗口（`login_window_seconds=600`）内，默认最多 `max_logins_per_window=4` 次外层登录（Windows 默认 `3` 次）、`max_switches_per_window=2` 次通道切换；超限进入显式 `CIRCUIT_OPEN` 静默冷却（`circuit_open_seconds=600`），输出包含原因、剩余冷却时长与计数摘要的结构化告警日志，期间停止自动重认证与切网。仅在冷却到期或检测到物理网卡链路/IP 恢复变化时解除熔断并执行单次恢复探测。
 - 冷却与封禁采用指数退避，分别受 `max_cooldown_seconds` / `max_ban_cooldown_seconds` 限制，到期前不参与候选或回切。
 - 开启 `auto_failback` 时，主通道连续健康 `wired_stable_cycles` 轮后试切换，备通道保持 `ACTIVE`；试切换失败时主通道冷却/封禁，备通道继续工作。关闭回切后主通道恢复为 `STANDBY`，仅在备通道故障时切换。
 - 状态全部保存在内存中，兼容 `ProtectHome=read-only`，不写 `$HOME` 状态文件。`--once` 任一通道健康或登录成功返回 0，全部失败返回 1。
@@ -381,6 +386,67 @@ PrivateTmp=true
 `login_jitter_seconds = 3`，避免两端同时抢认证。NAT 下的 Windows 客户端推荐设置
 `wired_auth_mode = standby`，礼让主路由先认证，并开启
 `disconnect_wlan_when_wired_healthy = true` 收敛无线兜底。
+
+### 主路由有线宕机时双台式机独立账号 Wi-Fi 兜底方案
+
+当树莓派主路由（如 `dc-pi`）使用账号 A 负责有线出口，两台 Windows 台式机分别使用
+独立的校园网账号 B、C 作为有线全断时的 Wi-Fi 兜底时，按以下配置部署：
+
+1. **台式机 `config.ini`**：
+   ```ini
+   [failover]
+   wired_auth_mode = passive
+   fail_threshold = 2
+   wired_stable_cycles = 2
+   disconnect_wlan_when_wired_healthy = true
+   release_wlan_session_on_wired_healthy = true
+   manage_route_metric = true
+   ```
+   - `wired_auth_mode = passive` 下，有线口**仅**通过多点外网真实探针判定是否健康，
+     绝不在有线口发起门户认证，也绝不拿本机账号（账号 B/C）调用 `online_list`
+     校验主路由（账号 A）的有线 NAT 出口，避免因账号不匹配导致误判或冲突重登。
+   - 有线连续探测失败达到 `fail_threshold` 时，自动拉起校园 Wi-Fi（`wlan_profile`），
+     调低无线路由 metric（有线 80 / 无线 25），并使用无线专用账号完成 CAS 登录兜底。
+   - 有线恢复并稳定达到 `wired_stable_cycles` 轮后，跳过有线口基于账号的
+     `cleanup_stale`，仅使用**无线账号**执行定向注销并按配置断开 Wi-Fi，不留幽灵会话，
+     也绝不会触碰主路由账号 A 的有线会话。
+
+2. **台式机 `.env`**（凭据仅存 `.env`/环境变量，严禁写入 `config.ini`）：
+   ```ini
+   # 可保留为主账号（或与无线账号一致）
+   NAU_USERNAME=account_a_or_primary
+   NAU_PASSWORD=password_a_or_primary
+
+   # 无线通道独立凭据（必须成对配置；若只配置其中一项将输出 WARN 并安全回退主账号）
+   NAU_WLAN_USERNAME=account_b
+   NAU_WLAN_PASSWORD=password_b
+   ```
+   - 未配置 `NAU_WLAN_USERNAME` / `NAU_WLAN_PASSWORD` 时，无线通道无缝回退至
+     `NAU_USERNAME` / `NAU_PASSWORD`，100% 兼容单账号旧配置。
+
+3. **设备上线感知变化与运维观测**：
+   - **出口 IP 变化**：切入 Wi-Fi 兜底期间，台式机公网出口 IP 切换为校园 Wi-Fi 直连地址
+     `10.200.x.x`（无线路由 metric 低于有线）；有线网卡可保留**无默认网关的静态 LAN IP**，
+     维持台式机之间及与树莓派的局域网互通。
+   - **状态文件隔离**：`state.json` 按 `(adapter_key, account)` 维度隔离历史 IP 记忆
+     （如 `"WLAN::account_b"`），兼容读取旧格式且独立无线账号不会认领旧无主记录，
+     彻底避免双账号清理串号。
+   - **`diagnose.py` 双账号巡检**：检测到与主账号不同的完整 `NAU_WLAN_USERNAME` 时，
+     自动分组巡检主账号与无线专用账号的在线设备列表；`passive` 模式下有线链路仅输出
+     外网探针结果并明确标注跳过有线出口账号校验。
+   - **`sessions.py` 双账号管理**：
+     ```powershell
+     # 默认同时分组列出主账号与独立无线账号的在线会话（-w 同理）
+     python sessions.py -l
+     python sessions.py -w --interval 600 --min-age 1800
+
+     # 显式针对无线专用账号查询或定向踢人
+     python sessions.py --wlan -l
+     python sessions.py --wlan -k 10.200.34.163
+
+     # 显式指定任意账号
+     python sessions.py --account account_b -l
+     ```
 ### 1. 文件与目录约定
 
 | 路径 | 说明 |

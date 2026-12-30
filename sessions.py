@@ -38,6 +38,7 @@ import configparser
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import nau_core
 from session_manager import (
     PortalSessionManager,
     PortalAPIError,
@@ -109,12 +110,41 @@ def load_settings():
         "PORTAL_API": os.environ.get("NAU_PORTAL_API", "http://10.255.252.12:803/eportal/portal/").strip(),
         # 账号级会话查询依赖 user_account 参数，缺它拿不到账号下全部在线会话
         "USERNAME": os.environ.get("NAU_USERNAME", "").strip(),
+        "PASSWORD": os.environ.get("NAU_PASSWORD", "").strip(),
+        # 可选的无线通道专用账号
+        "WLAN_USERNAME": os.environ.get("NAU_WLAN_USERNAME", "").strip(),
+        "WLAN_PASSWORD": os.environ.get("NAU_WLAN_PASSWORD", "").strip(),
         "ENABLE_SESSION_CLEANUP": cfg.getboolean("session_mgmt", "enable_session_cleanup", fallback=True),
         "RECENT_IPS_MAX": cfg.getint("session_mgmt", "recent_ips_max", fallback=5),
     }
 
 
-def create_manager(settings):
+def _mask_account(account):
+    if hasattr(nau_core, "mask_account"):
+        return nau_core.mask_account(account)
+    text = str(account or "").strip()
+    if not text:
+        return "<未配置>"
+    if len(text) <= 2:
+        return "***"
+    if len(text) <= 4:
+        return text[0] + "***"
+    return text[:2] + "***" + text[-2:]
+
+
+def resolve_wlan_account(settings):
+    """返回 (wlan_account, is_dedicated, is_partial, warning)。"""
+    p_user = str((settings or {}).get("USERNAME") or "").strip()
+    p_pass = str((settings or {}).get("PASSWORD") or "").strip()
+    w_user = str((settings or {}).get("WLAN_USERNAME") or "").strip()
+    w_pass = str((settings or {}).get("WLAN_PASSWORD") or "").strip()
+    is_partial = bool(w_user) != bool(w_pass)
+    eff_user, _eff_pass, is_dedicated, warn = nau_core.resolve_channel_credentials(
+        p_user, p_pass, w_user, w_pass, channel="wlan")
+    return eff_user, is_dedicated, is_partial, warn
+
+
+def create_manager(settings, account=None):
     """
     构造 PortalSessionManager。
 
@@ -123,9 +153,10 @@ def create_manager(settings):
     任一形态都不会抛 TypeError 打断命令行工具。
     """
     portal_ip = settings.get("PORTAL_IP")
+    target_account = settings.get("USERNAME") if account is None else account
     rich_kwargs = {
         "api_base": settings.get("PORTAL_API"),
-        "account": settings.get("USERNAME") or None,
+        "account": target_account or None,
     }
     try:
         return PortalSessionManager(portal_ip, **rich_kwargs)
@@ -167,12 +198,32 @@ def find_session_by_id(mgr, sid_text):
 
 # ==================== 子命令实现 ====================
 
-def cmd_list(mgr, as_json):
+def cmd_list(mgr, as_json, extra_wlan_mgr=None, primary_label="", wlan_label=""):
     sessions = mgr.list_sessions()
+    if extra_wlan_mgr is None:
+        if as_json:
+            print(json.dumps([s.to_dict() for s in sessions], ensure_ascii=False, indent=2))
+        else:
+            print_session_table(sessions)
+        return 0
+
+    wlan_sessions = extra_wlan_mgr.list_sessions()
     if as_json:
-        print(json.dumps([s.to_dict() for s in sessions], ensure_ascii=False, indent=2))
+        print(json.dumps({
+            "primary": {
+                "account": primary_label,
+                "sessions": [s.to_dict() for s in sessions],
+            },
+            "wlan": {
+                "account": wlan_label,
+                "sessions": [s.to_dict() for s in wlan_sessions],
+            },
+        }, ensure_ascii=False, indent=2))
     else:
+        print("===== [ 主账号: %s ] =====" % primary_label)
         print_session_table(sessions)
+        print("\n===== [ 无线专用账号: %s ] =====" % wlan_label)
+        print_session_table(wlan_sessions)
     return 0
 
 
@@ -246,15 +297,13 @@ def cmd_kick_all(mgr, exclude, assume_yes):
     return 0 if failed == 0 else 1
 
 
-def cmd_watch(mgr, interval, min_age, as_json):
-    """流量巡检: 两次采样算增量, 零增量且上线较久的会话判定为幽灵会话"""
-    print("[巡检] 第 1 次采样 ...")
-    try:
-        snap1 = mgr.traffic_snapshot()
-    except Exception as e:
-        print("请求失败: %s" % e, file=sys.stderr)
-        return 1
-    print("[巡检] 第 1 次采样完成 (%d 个会话), 等待 %d 秒后第 2 次采样 ..." % (len(snap1), interval))
+def _collect_watch_result(mgr, interval, min_age, progress_stream=None):
+    """采样两次并返回巡检结果字典；失败时抛出异常。"""
+    out = progress_stream if progress_stream is not None else sys.stdout
+    print("[巡检] 第 1 次采样 ...", file=out)
+    snap1 = mgr.traffic_snapshot()
+    print("[巡检] 第 1 次采样完成 (%d 个会话), 等待 %d 秒后第 2 次采样 ..." % (len(snap1), interval),
+          file=out)
     if interval > 0:
         time.sleep(interval)
     snap2 = mgr.traffic_snapshot()
@@ -274,13 +323,15 @@ def cmd_watch(mgr, interval, min_age, as_json):
     for ip in snap1:
         if ip not in snap2:
             gone.append(ip)
+    return {"ghosts": ghosts, "active": active,
+            "offline_during_watch": gone, "new_sessions": new}
 
-    if as_json:
-        print(json.dumps({"ghosts": ghosts, "active": active,
-                          "offline_during_watch": gone, "new_sessions": new},
-                         ensure_ascii=False, indent=2, default=str))
-        return 0
 
+def _print_watch_result(result, interval, min_age):
+    ghosts = result["ghosts"]
+    active = result["active"]
+    gone = result["offline_during_watch"]
+    new = result["new_sessions"]
     print("\n[巡检结果] 采样间隔 %ds, 幽灵判定阈值: 上线 >= %s 且流量增量为 0"
           % (interval, human_duration(min_age)))
     print("  活跃会话: %d 个" % len(active))
@@ -301,6 +352,46 @@ def cmd_watch(mgr, interval, min_age, as_json):
         print("  清理命令: python sessions.py -k <IP>")
     else:
         print("  未发现幽灵会话。")
+
+
+def cmd_watch(mgr, interval, min_age, as_json, extra_wlan_mgr=None,
+              primary_label="", wlan_label=""):
+    """流量巡检: 两次采样算增量, 零增量且上线较久的会话判定为幽灵会话"""
+    progress_stream = sys.stderr if as_json else sys.stdout
+    if extra_wlan_mgr is None:
+        try:
+            result = _collect_watch_result(
+                mgr, interval, min_age, progress_stream=progress_stream)
+        except Exception as e:
+            print("请求失败: %s" % e, file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+            return 0
+        _print_watch_result(result, interval, min_age)
+        return 0
+
+    try:
+        if not as_json:
+            print("===== [ 流量巡检 - 主账号: %s ] =====" % primary_label)
+        p_result = _collect_watch_result(
+            mgr, interval, min_age, progress_stream=progress_stream)
+        if not as_json:
+            _print_watch_result(p_result, interval, min_age)
+            print("\n===== [ 流量巡检 - 无线专用账号: %s ] =====" % wlan_label)
+        w_result = _collect_watch_result(
+            extra_wlan_mgr, interval, min_age, progress_stream=progress_stream)
+        if not as_json:
+            _print_watch_result(w_result, interval, min_age)
+    except Exception as e:
+        print("请求失败: %s" % e, file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps({
+            "primary": {"account": primary_label, "watch": p_result},
+            "wlan": {"account": wlan_label, "watch": w_result},
+        }, ensure_ascii=False, indent=2, default=str))
     return 0
 
 
@@ -344,26 +435,76 @@ def main(argv=None):
                         help="巡检幽灵判定: 最短上线时长秒 (默认 1800)")
     parser.add_argument("-d", "--detail", nargs="?", const="", default=None, metavar="YYYYMM",
                         help="查看历史会话详单 (该接口已随旧门户下线)")
+    parser.add_argument("--account", metavar="ID", default=None,
+                        help="显式指定要查询/管理的校园网账号 (默认为主账号 NAU_USERNAME)")
+    parser.add_argument("--wlan", action="store_true",
+                        help="使用无线专用账号 (NAU_WLAN_USERNAME) 查询或管理会话")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出")
     args = parser.parse_args(argv)
 
+    if args.account and args.wlan:
+        print("参数错误: --account 与 --wlan 不能同时指定", file=sys.stderr)
+        return 3
+
     settings = load_settings()
-    mgr = create_manager(settings)
+    primary_account = settings.get("USERNAME", "")
+    wlan_account, wlan_dedicated, wlan_partial, wlan_warn = resolve_wlan_account(settings)
+    if wlan_warn:
+        print("[WARN] %s" % wlan_warn, file=sys.stderr)
+
+    has_distinct_wlan = bool(
+        wlan_dedicated and wlan_account
+        and wlan_account.casefold() != primary_account.casefold()
+    )
+
+    if args.wlan:
+        if wlan_partial:
+            print("参数错误: 无线专用凭据配置不完整，拒绝操作（请同时配置 NAU_WLAN_USERNAME 与 NAU_WLAN_PASSWORD）",
+                  file=sys.stderr)
+            return 3
+        if not wlan_dedicated:
+            print("[提示] 未配置独立无线账号 NAU_WLAN_USERNAME/NAU_WLAN_PASSWORD，回退使用主账号 %s"
+                  % _mask_account(primary_account), file=sys.stderr)
+        active_account = wlan_account
+    elif args.account:
+        active_account = str(args.account).strip()
+    else:
+        active_account = primary_account
+
+    mgr = create_manager(settings, account=active_account)
+    dual_view = bool(not args.account and not args.wlan and has_distinct_wlan)
+    extra_wlan_mgr = create_manager(settings, account=wlan_account) if dual_view else None
 
     actions = [args.list, bool(args.kick), args.kick_all, args.watch, args.detail is not None]
     if not any(actions):
         args.list = True  # 无参数默认列表
 
+    if dual_view and (args.kick or args.kick_all):
+        print("[提示] 检测到独立无线账号 %s；当前踢人操作仅作用于主账号 %s，"
+              "如需管理无线账号会话请加 --wlan 或 --account <id>"
+              % (_mask_account(wlan_account), _mask_account(primary_account)),
+              file=sys.stderr)
+
     rc = 0
     try:
         if args.list:
-            rc = cmd_list(mgr, args.json) or rc
+            rc = cmd_list(
+                mgr, args.json,
+                extra_wlan_mgr=extra_wlan_mgr,
+                primary_label=_mask_account(primary_account),
+                wlan_label=_mask_account(wlan_account),
+            ) or rc
         if args.kick:
             rc = cmd_kick(mgr, args.kick) or rc
         if args.kick_all:
             rc = cmd_kick_all(mgr, args.exclude, args.yes) or rc
         if args.watch:
-            rc = cmd_watch(mgr, args.interval, args.min_age, args.json) or rc
+            rc = cmd_watch(
+                mgr, args.interval, args.min_age, args.json,
+                extra_wlan_mgr=extra_wlan_mgr,
+                primary_label=_mask_account(primary_account),
+                wlan_label=_mask_account(wlan_account),
+            ) or rc
         if args.detail is not None:
             rc = cmd_detail(mgr, args.detail or None) or rc
     except PortalAPIError as e:

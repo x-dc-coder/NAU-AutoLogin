@@ -155,6 +155,45 @@ def _read_config_parser():
     return cfg
 
 
+def mask_account(account):
+    """账号脱敏（例如 202612345 -> 20***45），优先委托 nau_core.mask_account。"""
+    if NAU_CORE is not None and hasattr(NAU_CORE, "mask_account"):
+        return NAU_CORE.mask_account(account)
+    text = str(account or "").strip()
+    if not text:
+        return "<空/未配置>"
+    if len(text) <= 2:
+        return "***"
+    if len(text) <= 4:
+        return text[0] + "***"
+    return text[:2] + "***" + text[-2:]
+
+
+def resolve_wlan_account_info(settings):
+    """返回 (wlan_account, is_dedicated_distinct, warning)。"""
+    p_user = str((settings or {}).get("USERNAME") or "").strip()
+    p_pass = str((settings or {}).get("PASSWORD") or "").strip()
+    w_user = str((settings or {}).get("WLAN_USERNAME") or "").strip()
+    w_pass = str((settings or {}).get("WLAN_PASSWORD") or "").strip()
+    if NAU_CORE is not None and hasattr(NAU_CORE, "resolve_channel_credentials"):
+        eff_user, _eff_pass, is_ded, warn = NAU_CORE.resolve_channel_credentials(
+            p_user, p_pass, w_user, w_pass, channel="wlan")
+    else:
+        if w_user and w_pass:
+            eff_user, is_ded, warn = w_user, True, ""
+        elif bool(w_user) != bool(w_pass):
+            eff_user, is_ded, warn = (
+                p_user,
+                False,
+                "检测到无线独立凭据配置不完整（仅配置了 NAU_WLAN_USERNAME 或 NAU_WLAN_PASSWORD 之一），"
+                "已安全回退主账号，绝不混用账号与密码",
+            )
+        else:
+            eff_user, is_ded, warn = p_user, False, ""
+    distinct = bool(is_ded and eff_user and eff_user.casefold() != p_user.casefold())
+    return eff_user, distinct, warn
+
+
 def _fallback_settings():
     """
     内置配置组装 (非 Windows 或 nau_autologin 导入失败时使用)。
@@ -165,6 +204,8 @@ def _fallback_settings():
     settings = {
         "USERNAME": os.environ.get("NAU_USERNAME", "").strip(),
         "PASSWORD": os.environ.get("NAU_PASSWORD", "").strip(),
+        "WLAN_USERNAME": os.environ.get("NAU_WLAN_USERNAME", "").strip(),
+        "WLAN_PASSWORD": os.environ.get("NAU_WLAN_PASSWORD", "").strip(),
         "PORTAL_IP": os.environ.get("NAU_PORTAL_IP", DEFAULT_PORTAL_IP).strip() or DEFAULT_PORTAL_IP,
         "PORTAL_API": os.environ.get("NAU_PORTAL_API", DEFAULT_PORTAL_API).strip() or DEFAULT_PORTAL_API,
         "WLAN_AC_IP": os.environ.get("NAU_WLAN_AC_IP", "10.255.255.22").strip(),
@@ -175,6 +216,7 @@ def _fallback_settings():
         "WLAN_PROFILE": cfg.get("adapter", "wlan_profile", fallback="i-NAU").strip(),
 
         "CHECK_INTERVAL": cfg.getint("failover", "check_interval", fallback=30),
+        "WIRED_AUTH_MODE": cfg.get("failover", "wired_auth_mode", fallback="auto").strip().lower(),
 
         "ENABLE_AP_OPTIMIZE": cfg.getboolean("ap_optimization", "enable_ap_optimize", fallback=True),
         "WEAK_SIGNAL_THRESHOLD": cfg.getint("ap_optimization", "weak_signal_threshold", fallback=45),
@@ -788,18 +830,33 @@ def section_sessions_and_probe(ctx):
     portal_api = settings.get("PORTAL_API") or DEFAULT_PORTAL_API
     username = settings.get("USERNAME") or ""
     detect_url = settings.get("DETECT_URL") or DEFAULT_DETECT_URL
+    wired_mode = str(settings.get("WIRED_AUTH_MODE") or "auto").strip().lower()
+    wlan_account, has_distinct_wlan, wlan_warn = resolve_wlan_account_info(settings)
 
     print("门户地址: %s" % portal_ip)
     print("门户 API: %s" % portal_api)
+    print("有线模式: %s" % wired_mode)
     print("判活方式: nau_core.is_online (online_list 按来源 IP 反查，绑定各网卡源地址)")
+    if wlan_warn:
+        print("[WARN] %s" % wlan_warn)
 
     # --- 账号级全量会话 (替代已下线的旧自服务 /api/selfservice/v1/online) ---
+    if has_distinct_wlan:
+        print("\n--- [分组 1: 主账号 / 有线通道 (%s)] ---" % mask_account(username))
     rows, error = fetch_account_sessions(portal_api, username)
     if error:
         print("账号会话查询失败: %s" % error)
         print("(该失败不影响后续判活与探针，请结合下面两行链路结论综合判断)")
     else:
-        render_account_sessions(rows, username)
+        render_account_sessions(rows, mask_account(username))
+
+    if has_distinct_wlan:
+        print("\n--- [分组 2: 无线专用账号 / WLAN 通道 (%s)] ---" % mask_account(wlan_account))
+        w_rows, w_error = fetch_account_sessions(portal_api, wlan_account)
+        if w_error:
+            print("无线专用账号会话查询失败: %s" % w_error)
+        else:
+            render_account_sessions(w_rows, mask_account(wlan_account))
 
     # --- 双链路各自绑源判活 + 探针 ---
     eth = ctx.get("eth") or {}
@@ -810,12 +867,28 @@ def section_sessions_and_probe(ctx):
     tested = False
     if eth_ip:
         tested = True
-        _report_link("有线链路", portal_api, detect_url, eth_ip, username)
+        if wired_mode == "passive":
+            _report_link_passive("有线链路(passive)", detect_url, eth_ip)
+        else:
+            _report_link("有线链路", portal_api, detect_url, eth_ip, username)
     if wlan_ip:
         tested = True
-        _report_link("无线链路", portal_api, detect_url, wlan_ip, username)
+        wlan_label = "无线链路"
+        if has_distinct_wlan:
+            wlan_label = "无线链路(account=%s)" % mask_account(wlan_account)
+        _report_link(wlan_label, portal_api, detect_url, wlan_ip, wlan_account)
     if not tested:
         print("有线与无线均无 IPv4 地址，无法按源 IP 判活，本节判活与探针跳过。")
+
+
+def _report_link_passive(label, detect_url, local_ip):
+    """passive 模式有线口：仅做绑源外网探针，不拿本机账号校验有线 NAT 出口。"""
+    try:
+        probe_ok, probe_msg = probe_external(detect_url, source_ip=local_ip)
+    except Exception as exc:
+        probe_ok, probe_msg = False, "%s: %s" % (type(exc).__name__, exc)
+    print("%s [%s]: 门户会话=跳过(passive 模式不校验有线出口账号), 外网探针=%s (%s)"
+          % (label, local_ip, "OK" if probe_ok else "FAIL", probe_msg))
 
 
 def _report_link(label, portal_api, detect_url, local_ip, account=None):
@@ -887,8 +960,14 @@ def print_header(settings, settings_source):
     """脚本级基础信息与模块可用性一览"""
     print("脚本目录: %s" % MODULE_DIR)
     print("配置来源: %s" % settings_source)
-    print("认证用户: %s" % (settings.get("USERNAME") or "<空/未配置>"))
+    print("认证用户: %s" % mask_account(settings.get("USERNAME")))
     print("认证密码: %s" % mask_string(settings.get("PASSWORD")))
+    wlan_account, has_distinct_wlan, wlan_warn = resolve_wlan_account_info(settings)
+    if has_distinct_wlan:
+        print("无线账号: %s (独立凭据)" % mask_account(wlan_account))
+    if wlan_warn:
+        print("[WARN] %s" % wlan_warn)
+    print("有线模式: %s" % (settings.get("WIRED_AUTH_MODE") or "auto"))
     print("认证服务: %s (门户API: %s)" % (settings.get("PORTAL_IP"), settings.get("PORTAL_API")))
     print("探针地址: %s" % settings.get("DETECT_URL"))
     print("目标有线: %s" % settings.get("ETH_NAME"))

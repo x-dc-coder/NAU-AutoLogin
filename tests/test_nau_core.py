@@ -793,3 +793,43 @@ def test_tcp_ping_probe_failure_tries_all_and_closes(monkeypatch):
     assert ok is False and "tcp probe unreachable" in reason
     assert all(sock.closed for sock in sockets)
     assert len([sock for sock in sockets if sock.connected]) == 2
+
+
+# ---------------------------------------------------------------------------
+# 多点外网探针 URL 解析（默认 >=2 独立端点 + 向后兼容单值）
+# ---------------------------------------------------------------------------
+
+
+def test_parse_detect_urls_defaults_and_delimiters():
+    import nau_core
+    assert len(nau_core.DEFAULT_DETECT_URLS) >= 2
+    assert nau_core.parse_detect_urls() == nau_core.DEFAULT_DETECT_URLS
+    parsed = nau_core.parse_detect_urls(
+        "http://a.example/204, http://b.example/204\nhttp://a.example/204; http://c.example/204"
+    )
+    assert parsed == (
+        "http://a.example/204",
+        "http://b.example/204",
+        "http://c.example/204",
+    )
+
+
+def test_parse_detect_urls_legacy_single_and_priority():
+    import nau_core
+    assert nau_core.parse_detect_urls("", legacy_url="http://legacy.example/204") == (
+        "http://legacy.example/204",
+    )
+    assert nau_core.parse_detect_urls(
+        "http://multi1.example/204,http://multi2.example/204",
+        legacy_url="http://legacy.example/204",
+    ) == (
+        "http://multi1.example/204",
+        "http://multi2.example/204",
+    )
+
+
+def test_nau_core_remains_python38_compatible():
+    import ast
+    source = (ROOT + "/nau_core.py")
+    with open(source, "r", encoding="utf-8") as handle:
+        ast.parse(handle.read(), feature_version=(3, 8))

@@ -1316,3 +1316,229 @@ def test_apply_route_metrics_same_metric_duplicate_gateway_is_idempotent(mod, mo
         cmd[1:4] == ["route", "del", "default"] and "100" in cmd
         for cmd in calls
     )
+
+
+# ---------------------------------------------------------------------------
+# 多点独立外网真实探针 + 防死循环 CIRCUIT_OPEN 熔断与切换上限
+# ---------------------------------------------------------------------------
+
+
+def test_multi_probe_passes_when_second_endpoint_succeeds(mod, monkeypatch):
+    seen = []
+
+    def fake_get(url, source_ip=None, timeout=8):
+        seen.append((url, source_ip))
+        if "first" in url:
+            raise mod.nau_core.TransportError("timeout")
+        return 204, "", url
+
+    monkeypatch.setattr(mod.nau_core, "http_get", fake_get)
+    ok, reason = mod.probe_internet(
+        "http://first.invalid/204", "10.255.252.12",
+        detect_urls=("http://first.invalid/204", "http://second.invalid/204"),
+        detect_url_v6="", source_ip="10.0.0.2", strict_source=True,
+    )
+    assert ok is True
+    assert "http://second.invalid/204" in reason
+    assert "http://first.invalid/204" in reason
+    assert seen == [
+        ("http://first.invalid/204", "10.0.0.2"),
+        ("http://second.invalid/204", "10.0.0.2"),
+    ]
+
+
+def test_multi_probe_fails_only_when_all_endpoints_fail(mod, monkeypatch):
+    seen = []
+
+    def fake_get(url, source_ip=None, timeout=8):
+        seen.append(url)
+        if "first" in url:
+            raise mod.nau_core.TransportError("timeout")
+        return 302, "portal login", "http://10.255.252.12/login"
+
+    monkeypatch.setattr(mod.nau_core, "http_get", fake_get)
+    ok, reason = mod.probe_internet(
+        "http://first.invalid/204", "10.255.252.12",
+        detect_urls=("http://first.invalid/204", "http://second.invalid/204"),
+        detect_url_v6="", source_ip="10.0.0.2", strict_source=True,
+    )
+    assert ok is False
+    assert seen == ["http://first.invalid/204", "http://second.invalid/204"]
+    assert "http://first.invalid/204" in reason
+    assert "http://second.invalid/204" in reason
+
+
+def test_load_settings_detect_urls_and_legacy_compatibility(mod, monkeypatch, tmp_path):
+    _clear_failover_env(mod, monkeypatch)
+    monkeypatch.delenv("NAU_DETECT_URLS", raising=False)
+    monkeypatch.delenv("NAU_DETECT_URL", raising=False)
+
+    # 无任何探针配置 -> 默认 >=2 独立外部端点
+    p_default = tmp_path / "default.ini"
+    p_default.write_text("[portal]\nportal_ip = 10.255.252.12\n", encoding="utf-8")
+    s_default = mod.load_settings(p_default)
+    assert len(s_default.detect_urls) >= 2
+    assert s_default.detect_url == s_default.detect_urls[0]
+
+    # 仅显式配置单值 detect_url -> 向后兼容只使用该 URL
+    p_legacy = tmp_path / "legacy.ini"
+    p_legacy.write_text(
+        "[portal]\ndetect_url = http://legacy.invalid/generate_204\n", encoding="utf-8")
+    s_legacy = mod.load_settings(p_legacy)
+    assert s_legacy.detect_urls == ("http://legacy.invalid/generate_204",)
+    assert s_legacy.detect_url == "http://legacy.invalid/generate_204"
+
+    # 环境变量 NAU_DETECT_URLS 覆盖
+    monkeypatch.setenv("NAU_DETECT_URLS", "http://e1.invalid/204, http://e2.invalid/204")
+    s_env = mod.load_settings(p_legacy)
+    assert s_env.detect_urls == ("http://e1.invalid/204", "http://e2.invalid/204")
+
+
+def test_linux_config_loads_guard_thresholds(mod, monkeypatch, tmp_path):
+    _clear_failover_env(mod, monkeypatch)
+    cfg_path = tmp_path / "config.ini"
+    cfg_path.write_text("""[portal]
+iface = eth0
+[failover]
+enabled = true
+backup_iface = wlan0
+probe_fail_threshold = 3
+login_window_seconds = 600
+max_logins_per_window = 4
+max_switches_per_window = 2
+circuit_open_seconds = 600
+""", encoding="utf-8")
+    loaded = mod.load_settings(cfg_path)
+    assert loaded.probe_fail_threshold == 3
+    assert loaded.failover.login_window_seconds == 600
+    assert loaded.failover.max_logins_per_window == 4
+    assert loaded.failover.max_switches_per_window == 2
+    assert loaded.failover.circuit_open_seconds == 600
+
+
+def test_failover_switch_limit_opens_circuit_and_recovers_after_cooldown(mod, monkeypatch, capsys):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    cfg = settings(mod, failover=failover_policy(
+        mod, fail_threshold=1, link_fail_threshold=1,
+        wired_stable_cycles=1, auto_failback=True,
+        cooldown_seconds=10, max_cooldown_seconds=40,
+        login_window_seconds=600, max_switches_per_window=2,
+        circuit_open_seconds=600))
+    controller = net.make_controller(clock, failover=cfg.failover)
+
+    # 第 1 次切换: primary -> backup
+    net.ips["eth0"] = None
+    net.probes["10.0.0.3"] = (True, "204")
+    assert controller.run_once() is True
+    assert controller.active_role == "backup"
+    assert len(controller.switch_times) == 1
+
+    # 第 2 次切换: backup -> primary (自动回切)
+    clock.advance(10)
+    net.ips["eth0"] = "10.0.0.2"
+    net.probes["10.0.0.2"] = (True, "204")
+    assert controller.run_once() is True
+    assert controller.active_role == "primary"
+    assert len(controller.switch_times) == 2
+
+    # 尝试第 3 次切换 -> 触发 CIRCUIT_OPEN 熔断冷却
+    clock.advance(10)
+    net.ips["eth0"] = None
+    assert controller.run_once() is False
+    assert controller.circuit_open is True
+    assert controller.active_role == "primary"
+    out = capsys.readouterr().out
+    assert "CIRCUIT_OPEN" in out and "switch_limit_reached" in out
+
+    # 冷却期内不发登录、不探测、不切网
+    net.calls.clear()
+    clock.advance(100)
+    assert controller.run_once() is False
+    assert net.calls == []
+    assert "CIRCUIT_OPEN" in capsys.readouterr().out
+
+    # 冷却到期后自动解除并恢复探测
+    clock.advance(510)
+    net.ips["eth0"] = "10.0.0.2"
+    net.probes["10.0.0.2"] = (True, "204")
+    assert controller.run_once() is True
+    assert controller.circuit_open is False
+
+
+def test_failover_circuit_open_recovers_early_on_link_reconnect(mod, monkeypatch, capsys):
+    clock = Clock()
+    net = FakeNetwork(mod, monkeypatch)
+    cfg = settings(mod, failover=failover_policy(
+        mod, auth_fail_threshold=10,
+        login_window_seconds=600, max_logins_per_window=4,
+        circuit_open_seconds=600))
+    controller = net.make_controller(clock, failover=cfg.failover)
+    net.outcomes["10.0.0.2"] = mod.LoginOutcome(ok=False, verified=False, message="fail")
+
+    for _ in range(4):
+        controller.run_once()
+    assert controller.circuit_open is True
+    assert "CIRCUIT_OPEN" in capsys.readouterr().out
+
+    # 冷却期内 IP 未变 -> 静默跳过
+    net.calls.clear()
+    clock.advance(30)
+    assert controller.run_once() is False
+    assert net.calls == []
+
+    # 模拟物理网卡重连并拿到新 IP -> 提前解除熔断并执行单次恢复探测
+    clock.advance(10)
+    net.ips["eth0"] = "10.0.0.88"
+    net.probes["10.0.0.88"] = (True, "204")
+    assert controller.run_once() is True
+    assert controller.circuit_open is False
+    assert "link_reconnect" in capsys.readouterr().out
+
+
+def test_single_channel_guard_debounce_circuit_open_and_reconnect(mod, monkeypatch, capsys):
+    now = [0.0]
+    guard = mod.SingleChannelGuard(
+        fail_threshold=3, login_window_seconds=600,
+        max_logins_per_window=4, circuit_open_seconds=600,
+        now_fn=lambda: now[0])
+    cfg = settings(mod, failover=failover_policy(mod, enabled=False))
+    ip_holder = ["10.0.0.2"]
+    login_calls = []
+    probe_ok = [False]
+
+    monkeypatch.setattr(mod, "detect_local_ip", lambda *_a, **_kw: ip_holder[0])
+    monkeypatch.setattr(mod, "probe_internet_reason",
+                        lambda *_a, **_kw: (probe_ok[0], "ok" if probe_ok[0] else "down"))
+    monkeypatch.setattr(mod.nau_core, "is_online",
+                        lambda *_a, **_kw: (False, None, "offline"))
+    monkeypatch.setattr(mod, "portal_login_ex",
+                        lambda *_a: (login_calls.append(1) or mod.LoginOutcome(
+                            ok=False, verified=False, message="fail")))
+
+    # 连续失败防抖: 前 2 次不触发认证，第 3 次触发认证
+    assert mod.run_cycle(cfg, guard=guard) is mod.CycleResult.DEGRADED
+    assert mod.run_cycle(cfg, guard=guard) is mod.CycleResult.DEGRADED
+    assert len(login_calls) == 0
+    assert mod.run_cycle(cfg, guard=guard) is mod.CycleResult.LOGIN_FAIL
+    assert len(login_calls) == 1
+
+    # 接下来再失败 3 次达到 4 次上限 -> 进入 CIRCUIT_OPEN
+    assert mod.run_cycle(cfg, guard=guard) is mod.CycleResult.LOGIN_FAIL
+    assert mod.run_cycle(cfg, guard=guard) is mod.CycleResult.LOGIN_FAIL
+    assert mod.run_cycle(cfg, guard=guard) is mod.CycleResult.CIRCUIT_OPEN
+    assert guard.circuit_open is True
+    assert len(login_calls) == 4
+    assert "CIRCUIT_OPEN" in capsys.readouterr().out
+
+    # 冷却期内跳过认证
+    now[0] += 60
+    assert mod.run_cycle(cfg, guard=guard) is mod.CycleResult.CIRCUIT_OPEN
+    assert len(login_calls) == 4
+
+    # 物理 IP 变化提前解除并执行单次恢复探测
+    ip_holder[0] = "10.0.0.99"
+    probe_ok[0] = True
+    assert mod.run_cycle(cfg, guard=guard) is mod.CycleResult.ONLINE
+    assert guard.circuit_open is False
+    assert "link_reconnect" in capsys.readouterr().out

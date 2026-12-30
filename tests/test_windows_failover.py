@@ -925,3 +925,140 @@ def test_check_portal_online_passes_account_for_nat_target(mod, monkeypatch):
         assert row_other is None
     finally:
         monkeypatch.setattr(mod.nau_core, "http_get", orig_http_get)
+
+
+# ---------------------------------------------------------------------------
+# 多点独立外网真实探针 + 防死循环 CIRCUIT_OPEN 熔断与切换上限
+# ---------------------------------------------------------------------------
+
+
+def test_windows_multi_probe_second_endpoint_succeeds_and_all_fail(mod):
+    seen = []
+
+    def probe_second_ok(url, source_ip=None, timeout=8):
+        seen.append((url, source_ip))
+        if "first" in url:
+            return False, "timeout"
+        return True, "external probe 204 OK"
+
+    ok, reason = mod.check_external_probes(
+        ("http://first.invalid/204", "http://second.invalid/204"),
+        source_ip="10.0.0.2", probe_fn=probe_second_ok,
+    )
+    assert ok is True
+    assert "http://second.invalid/204" in reason
+    assert "http://first.invalid/204" in reason
+    assert seen == [
+        ("http://first.invalid/204", "10.0.0.2"),
+        ("http://second.invalid/204", "10.0.0.2"),
+    ]
+
+    ok_all, reason_all = mod.check_external_probes(
+        ("http://first.invalid/204", "http://second.invalid/204"),
+        source_ip="10.0.0.2", probe_fn=lambda url, **_kw: (False, "down"),
+    )
+    assert ok_all is False
+    assert "http://first.invalid/204" in reason_all
+    assert "http://second.invalid/204" in reason_all
+
+
+def test_windows_load_settings_detect_urls_and_guard_keys(mod, monkeypatch, tmp_path):
+    monkeypatch.setattr(mod, "load_env", lambda: None)
+    monkeypatch.setattr(mod, "get_script_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(mod, "get_default_user_dir", lambda: str(tmp_path))
+    monkeypatch.delenv("NAU_DETECT_URLS", raising=False)
+    monkeypatch.delenv("NAU_DETECT_URL", raising=False)
+
+    (tmp_path / "config.ini").write_text(
+        "[failover]\nmax_switches_per_window = 2\ncircuit_open_seconds = 600\n",
+        encoding="utf-8",
+    )
+    cfg = mod.load_settings()
+    assert len(cfg["DETECT_URLS"]) >= 2
+    assert cfg["DETECT_URL"] == cfg["DETECT_URLS"][0]
+    assert cfg["MAX_SWITCHES_PER_WINDOW"] == 2
+    assert cfg["CIRCUIT_OPEN_SECONDS"] == 600
+
+    monkeypatch.setenv("NAU_DETECT_URL", "http://legacy.invalid/204")
+    cfg_legacy = mod.load_settings()
+    assert cfg_legacy["DETECT_URLS"] == ("http://legacy.invalid/204",)
+    assert cfg_legacy["DETECT_URL"] == "http://legacy.invalid/204"
+
+
+def test_windows_login_guard_switch_limit_and_circuit_open_recovery(mod):
+    now = [0.0]
+    logs = []
+    guard = mod.WindowsLoginGuard(
+        login_window_seconds=600, max_logins_per_window=3,
+        max_switches_per_window=2, circuit_open_seconds=600,
+        now_fn=lambda: now[0], sleep_fn=lambda _d: None,
+        random_fn=lambda _a, _b: 0, logger=lambda *args: logs.append(args),
+    )
+    assert guard.can_switch("wlan")[0] is True
+    guard.record_switch()
+    assert guard.can_switch("wired")[0] is True
+    guard.record_switch()
+    allowed, reason = guard.can_switch("wlan")
+    assert allowed is False
+    assert "CIRCUIT_OPEN" in reason
+    assert guard.circuit_open is True
+    assert any("CIRCUIT_OPEN" in msg for _lvl, msg in logs)
+
+    # 冷却期内禁止登录和切换
+    now[0] += 100
+    assert guard.can_login("wired")[0] is False
+    assert guard.can_switch("wired")[0] is False
+
+    # 物理链路/IP 恢复事件提前解除熔断
+    assert guard.notify_link_reconnected("wired", "10.0.0.2", "10.0.0.99") is True
+    assert guard.circuit_open is False
+    assert guard.can_login("wired")[0] is True
+
+
+def test_windows_controller_circuit_open_skips_and_recovers_on_ip_change(mod):
+    now = [0.0]
+    logs = []
+    adapters = {
+        "以太网 2": {"state": "connected", "ip": "10.0.0.2"},
+        "WLAN": {"state": "disconnected", "ip": None},
+    }
+    eval_calls = []
+    guard = mod.WindowsLoginGuard(
+        login_window_seconds=600, max_logins_per_window=3,
+        max_switches_per_window=2, circuit_open_seconds=600,
+        now_fn=lambda: now[0], sleep_fn=lambda _d: None,
+        random_fn=lambda _a, _b: 0, logger=lambda *args: logs.append(args),
+    )
+    controller = mod.WindowsFailoverController(
+        guard=guard, now_fn=lambda: now[0],
+        adapter_fn=lambda: adapters,
+        wlan_detail_fn=lambda: {"connected": False, "ssid": None},
+        evaluate_fn=lambda _p, ip, *_a, **_kw: (eval_calls.append(ip) or mod.LINK_HEALTHY, "ok"),
+        metric_fn=lambda *_a: None, cleanup_fn=lambda *_a: None,
+        sleep_fn=lambda _d: None, logger=lambda *args: logs.append(args),
+    )
+    settings = _settings(mod)
+
+    # 先正常初始化一次记录 _last_eth_ip
+    assert controller.step(settings) is True
+    guard._open_circuit("test_forced_open")
+    eval_calls.clear()
+
+    # 冷却期内且 IP 未变 -> 静默跳过探测与认证
+    now[0] += 30
+    assert controller.step(settings) is False
+    assert eval_calls == []
+    assert any("CIRCUIT_OPEN" in msg for _lvl, msg in logs)
+
+    # 物理网卡 IP 发生变化 -> 提前解除熔断并执行单次恢复探测
+    now[0] += 10
+    adapters["以太网 2"] = {"state": "connected", "ip": "10.0.0.55"}
+    assert controller.step(settings) is True
+    assert guard.circuit_open is False
+    assert eval_calls == ["10.0.0.55"]
+
+
+def test_windows_source_remains_python38_compatible():
+    import ast
+    source = (ROOT / "nau_autologin.pyw").read_text(encoding="utf-8")
+    ast.parse(source, feature_version=(3, 8))

@@ -68,6 +68,8 @@ try:
         DEFAULT_PORTAL_API,
         DEFAULT_AC_IP,
         DEFAULT_AC_NAME,
+        DEFAULT_DETECT_URL,
+        DEFAULT_DETECT_URLS,
         PortalError,
         TransportError,
         PortalRejected,
@@ -77,6 +79,11 @@ except Exception:  # nau_core 缺失时用契约默认值兜底，保证本模�
     DEFAULT_PORTAL_API = "http://10.255.252.12:803/eportal/portal/"
     DEFAULT_AC_IP = "10.255.255.22"
     DEFAULT_AC_NAME = "bras"
+    DEFAULT_DETECT_URL = "http://connect.rom.miui.com/generate_204"
+    DEFAULT_DETECT_URLS = (
+        "http://connect.rom.miui.com/generate_204",
+        "http://cp.cloudflare.com/generate_204",
+    )
 
     class PortalError(Exception):
         """nau_core 缺失时的占位异常基类 (仅用于保持 except 子句语法有效)"""
@@ -191,6 +198,95 @@ def env_bool(name, default=False):
         return False
     return default
 
+VALID_WIRED_AUTH_MODES = ("auto", "standby", "primary", "passive")
+
+
+def _mask_account(account):
+    """脱敏校园网账号标识，优先委托 nau_core.mask_account。"""
+    helper = getattr(nau_core, "mask_account", None)
+    if helper is not None:
+        return helper(account)
+    text = str(account or "").strip()
+    if not text:
+        return "<未配置>"
+    if len(text) <= 2:
+        return "***"
+    if len(text) <= 4:
+        return text[0] + "***"
+    return text[:2] + "***" + text[-2:]
+
+
+def _resolve_channel_credentials(settings, channel="default"):
+    """按通道解析 (username, password, is_dedicated, warning)。"""
+    cfg = settings or {}
+    p_user = str(cfg.get("USERNAME") or "").strip()
+    p_pass = str(cfg.get("PASSWORD") or "").strip()
+    w_user = str(cfg.get("WLAN_USERNAME") or "").strip()
+    w_pass = str(cfg.get("WLAN_PASSWORD") or "").strip()
+    helper = getattr(nau_core, "resolve_channel_credentials", None)
+    if helper is not None:
+        return helper(p_user, p_pass, w_user, w_pass, channel=channel)
+    ch = str(channel or "default").strip().lower()
+    if ch not in ("wlan", "wifi"):
+        return p_user, p_pass, False, ""
+    if w_user and w_pass:
+        return w_user, w_pass, True, ""
+    if bool(w_user) != bool(w_pass):
+        return (
+            p_user,
+            p_pass,
+            False,
+            "检测到无线独立凭据配置不完整（仅配置了 NAU_WLAN_USERNAME 或 NAU_WLAN_PASSWORD 之一），"
+            "已安全回退主账号，绝不混用账号与密码",
+        )
+    return p_user, p_pass, False, ""
+
+
+def channel_settings(settings, channel="default"):
+    """返回绑定指定通道账号与密码的 settings 视图（不修改原 dict）。"""
+    base = dict(settings or {})
+    user, password, is_dedicated, warning = _resolve_channel_credentials(base, channel=channel)
+    base["USERNAME"] = user
+    base["PASSWORD"] = password
+    base["_CHANNEL"] = str(channel or "default").strip().lower()
+    base["_CHANNEL_DEDICATED_ACCOUNT"] = bool(is_dedicated)
+    if warning:
+        base["_CHANNEL_CRED_WARNING"] = warning
+    return base
+
+
+def _normalize_wired_auth_mode(raw_mode):
+    mode = str(raw_mode or "auto").strip().lower()
+    if mode in VALID_WIRED_AUTH_MODES:
+        return mode
+    return "auto"
+
+
+def _parse_detect_urls(raw_urls=None, legacy_url=""):
+    """解析多点探针 URL 列表；优先委托 nau_core.parse_detect_urls。"""
+    parser = getattr(nau_core, "parse_detect_urls", None)
+    if parser is not None:
+        return parser(raw_urls, legacy_url=legacy_url, default_urls=DEFAULT_DETECT_URLS)
+    candidates = []
+    if isinstance(raw_urls, (list, tuple, set)):
+        items = raw_urls
+    elif raw_urls is not None:
+        items = [raw_urls]
+    else:
+        items = []
+    for item in items:
+        for part in re.split(r"[,;\r\n]+", str(item or "")):
+            cleaned = part.strip()
+            if cleaned and cleaned not in candidates:
+                candidates.append(cleaned)
+    if candidates:
+        return tuple(candidates)
+    single = str(legacy_url or "").strip()
+    if single:
+        return (single,)
+    return DEFAULT_DETECT_URLS
+
+
 def load_settings():
     """
     加载 config.ini 配置项，并结合环境变量中的敏感认证凭据。
@@ -198,6 +294,7 @@ def load_settings():
     2026-12 配置清理 (需求 12):
       - 删除已无意义的 DOMAIN (项目内已无明文 legacy 登录)
       - 新增 STATE_PATH (会话交接状态文件) / CAS_USE_PROXY / MAX_CAPTCHA_RETRY
+      - 新增多点外网探针 DETECT_URLS 与 CIRCUIT_OPEN 熔断/切换上限配置
       - PORTAL_API / WLAN_AC_IP 默认值统一取自 nau_core 契约常量，避免多处硬编码漂移
     """
     load_env()
@@ -220,19 +317,47 @@ def load_settings():
         except Exception:
             pass
 
+    raw_detect_urls = (os.environ.get("NAU_DETECT_URLS", "").strip()
+                       or cfg.get("portal", "detect_urls", fallback="").strip()
+                       or cfg.get("failover", "detect_urls", fallback="").strip())
+    explicit_detect_url = (os.environ.get("NAU_DETECT_URL", "").strip()
+                           or cfg.get("portal", "detect_url", fallback="").strip()
+                           or cfg.get("failover", "detect_url", fallback="").strip())
+    detect_urls = _parse_detect_urls(raw_detect_urls, legacy_url=explicit_detect_url)
+
+    def _env_int(env_name, section, key, default, minimum=1):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            try:
+                return max(minimum, int(raw))
+            except ValueError:
+                pass
+        try:
+            return max(minimum, cfg.getint(section, key, fallback=default))
+        except ValueError:
+            return default
+
     # 提取合并配置
+    raw_wired_mode = cfg.get("failover", "wired_auth_mode", fallback="auto").strip().lower()
+    wired_auth_mode = _normalize_wired_auth_mode(raw_wired_mode)
+    primary_user = os.environ.get("NAU_USERNAME", "").strip()
+    primary_pass = os.environ.get("NAU_PASSWORD", "").strip()
+    wlan_user = os.environ.get("NAU_WLAN_USERNAME", "").strip()
+    wlan_pass = os.environ.get("NAU_WLAN_PASSWORD", "").strip()
     settings = {
-        # 认证凭据 (优先从环境变量读取)
-        "USERNAME": os.environ.get("NAU_USERNAME", "").strip(),
-        "PASSWORD": os.environ.get("NAU_PASSWORD", "").strip(),
+        # 认证凭据 (优先从环境变量读取；无线通道可独立配置 NAU_WLAN_USERNAME / NAU_WLAN_PASSWORD)
+        "USERNAME": primary_user,
+        "PASSWORD": primary_pass,
+        "WLAN_USERNAME": wlan_user,
+        "WLAN_PASSWORD": wlan_pass,
         "PORTAL_IP": (os.environ.get("NAU_PORTAL_IP", "").strip() or DEFAULT_PORTAL_IP),
         # 深澜 eportal API 基址（2026-12-01 实测：门户从 10.255.254.23 迁到 10.255.252.12:803）
         "PORTAL_API": (os.environ.get("NAU_PORTAL_API", "").strip() or DEFAULT_PORTAL_API),
         # 认证服务器（AC）IP/名称，出现在 a79.htm 的 wlanacip 参数里
         "WLAN_AC_IP": (os.environ.get("NAU_WLAN_AC_IP", "").strip() or DEFAULT_AC_IP),
         "WLAN_AC_NAME": (os.environ.get("NAU_WLAN_AC_NAME", "").strip() or DEFAULT_AC_NAME),
-        "DETECT_URL": (os.environ.get("NAU_DETECT_URL", "").strip()
-                       or "http://connect.rom.miui.com/generate_204"),
+        "DETECT_URLS": detect_urls,
+        "DETECT_URL": detect_urls[0],
 
         # CAS OAuth 认证参数 (仅环境变量可覆盖，非敏感项)
         "CAS_BASE": (os.environ.get("NAU_CAS_BASE", "").strip() or _CAS_DEFAULT_BASE),
@@ -250,12 +375,15 @@ def load_settings():
         "DISCONNECT_WLAN_WHEN_WIRED_HEALTHY": cfg.getboolean("failover", "disconnect_wlan_when_wired_healthy", fallback=False),
         "WIRED_STABLE_CYCLES": cfg.getint("failover", "wired_stable_cycles", fallback=2),
         "FAIL_THRESHOLD": cfg.getint("failover", "fail_threshold", fallback=2),
+        "PROBE_FAIL_THRESHOLD": _env_int("NAU_FAILOVER_PROBE_FAIL_THRESHOLD", "failover", "probe_fail_threshold", 2),
         "NO_SESSION_RECHECK_SECONDS": cfg.getfloat("failover", "no_session_recheck_seconds", fallback=3),
-        "WIRED_AUTH_MODE": cfg.get("failover", "wired_auth_mode", fallback="auto").strip().lower(),
+        "WIRED_AUTH_MODE": wired_auth_mode,
         "STANDBY_DEFER_CYCLES": cfg.getint("failover", "standby_defer_cycles", fallback=2),
         "LOGIN_JITTER_SECONDS": cfg.getfloat("failover", "login_jitter_seconds", fallback=3.0),
-        "LOGIN_WINDOW_SECONDS": cfg.getint("failover", "login_window_seconds", fallback=600),
-        "MAX_LOGINS_PER_WINDOW": cfg.getint("failover", "max_logins_per_window", fallback=3),
+        "LOGIN_WINDOW_SECONDS": _env_int("NAU_FAILOVER_LOGIN_WINDOW_SECONDS", "failover", "login_window_seconds", 600),
+        "MAX_LOGINS_PER_WINDOW": _env_int("NAU_FAILOVER_MAX_LOGINS_PER_WINDOW", "failover", "max_logins_per_window", 3),
+        "MAX_SWITCHES_PER_WINDOW": _env_int("NAU_FAILOVER_MAX_SWITCHES_PER_WINDOW", "failover", "max_switches_per_window", 2),
+        "CIRCUIT_OPEN_SECONDS": _env_int("NAU_FAILOVER_CIRCUIT_OPEN_SECONDS", "failover", "circuit_open_seconds", 600),
         "RELEASE_WLAN_SESSION_ON_WIRED_HEALTHY": cfg.getboolean("failover", "release_wlan_session_on_wired_healthy", fallback=True),
         "ALLOW_OVERRIDE_OTHER_SSID": cfg.getboolean("failover", "allow_override_other_ssid", fallback=False),
         "MANAGE_ROUTE_METRIC": cfg.getboolean("failover", "manage_route_metric", fallback=True),
@@ -292,6 +420,18 @@ def load_settings():
 
     if not settings["LOG_PATH"]:
         settings["LOG_PATH"] = os.path.join(get_default_user_dir(), "autologin.log")
+
+    if raw_wired_mode and raw_wired_mode not in VALID_WIRED_AUTH_MODES:
+        settings["WIRED_AUTH_MODE_WARNING"] = (
+            "未知 wired_auth_mode=%r，已回落为 auto（可选: %s）"
+            % (raw_wired_mode, " | ".join(VALID_WIRED_AUTH_MODES))
+        )
+
+    eff_wu, eff_wp, is_ded, cred_warn = _resolve_channel_credentials(settings, channel="wlan")
+    settings["WLAN_EFFECTIVE_USERNAME"] = eff_wu
+    settings["WLAN_EFFECTIVE_PASSWORD"] = eff_wp
+    settings["WLAN_USES_DEDICATED_ACCOUNT"] = is_ded
+    settings["WLAN_CRED_WARNING"] = cred_warn
 
     return settings
 
@@ -967,6 +1107,44 @@ def check_external_probe(probe_url, source_ip=None, timeout=8):
     return True, "external probe 200 OK"
 
 
+def check_external_probes(probe_urls, source_ip=None, timeout=8, probe_fn=None):
+    """多点独立外网真实探针交叉核验（强制绕开代理直连 + 绑定物理源 IP）。
+
+    任一端点成功即判定外网连通；所有端点均失败才判定失败并返回完整失败摘要。
+    """
+    urls = _parse_detect_urls(probe_urls, legacy_url="") if probe_urls else ()
+    if not urls:
+        return False, "external probe urls empty"
+    probe = probe_fn or check_external_probe
+    failures = []
+    for url in urls:
+        try:
+            ok, msg = probe(url, source_ip=source_ip, timeout=timeout)
+        except TypeError:
+            ok, msg = probe(url, source_ip=source_ip)
+        except Exception as exc:
+            ok, msg = False, "external probe error: %s" % exc
+        if ok:
+            if failures:
+                return True, "%s (%s); 前序端点失败: %s" % (msg, url, "; ".join(failures))
+            return True, msg if len(urls) == 1 else "%s (%s)" % (msg, url)
+        failures.append("%s: %s" % (url, msg) if len(urls) > 1 else str(msg or ""))
+    return False, "; ".join(failures)
+
+
+def _effective_detect_urls(detect_url, settings):
+    if isinstance(detect_url, (list, tuple)):
+        return _parse_detect_urls(detect_url, legacy_url="")
+    configured = (settings or {}).get("DETECT_URLS") if isinstance(settings, dict) else None
+    if configured:
+        parsed = _parse_detect_urls(configured, legacy_url="")
+        single = str(detect_url or "").strip()
+        if not single or single == parsed[0]:
+            return parsed
+    single = str(detect_url or "").strip()
+    return (single,) if single else DEFAULT_DETECT_URLS
+
+
 LINK_HEALTHY = "HEALTHY"
 LINK_NEED_LOGIN = "NEED_LOGIN"
 LINK_DNS_DEGRADED = "DNS_DEGRADED"
@@ -976,15 +1154,22 @@ LINK_PORTAL_UNREACHABLE = "PORTAL_UNREACHABLE"
 
 def evaluate_link_state(portal_ip, local_ip, detect_url, settings, *, probe_fn=None,
                         portal_check_fn=None, tcp_probe_fn=None, sleep_fn=time.sleep):
-    """探针优先判活；门户在线但外网不通时只报告劣化，绝不直接触发重登。"""
+    """多点探针优先判活；门户在线但外网不通时只报告劣化，绝不直接触发重登。"""
     probe = probe_fn or check_external_probe
     portal_check = portal_check_fn or check_portal_online
     if tcp_probe_fn is None:
         tcp_probe_fn = getattr(nau_core, "tcp_ping_probe", None)
+    urls = _effective_detect_urls(detect_url, settings)
 
     def probe_once():
+        if len(urls) == 1:
+            try:
+                ok, message = probe(urls[0], source_ip=local_ip)
+                return bool(ok), str(message or "")
+            except Exception as exc:
+                return False, "external probe error: %s" % exc
         try:
-            ok, message = probe(detect_url, source_ip=local_ip)
+            ok, message = check_external_probes(urls, source_ip=local_ip, probe_fn=probe)
             return bool(ok), str(message or "")
         except Exception as exc:
             return False, "external probe error: %s" % exc
@@ -1032,32 +1217,117 @@ def evaluate_link_state(portal_ip, local_ip, detect_url, settings, *, probe_fn=N
 
 
 class WindowsLoginGuard:
-    """纯内存登录频率守卫：滑动窗口硬熔断 + 分通道指数冷却 + NAT 错峰。"""
+    """纯内存登录与切网护栏：滑动窗口硬熔断 + 显式 CIRCUIT_OPEN 冷却 + 分通道退避 + NAT 错峰。"""
 
     def __init__(self, login_window_seconds=600, max_logins_per_window=3, *,
+                 max_switches_per_window=2, circuit_open_seconds=600,
                  now_fn=None, sleep_fn=None, random_fn=None, logger=None):
         self.login_window_seconds = max(1, int(login_window_seconds))
         self.max_logins_per_window = max(1, int(max_logins_per_window))
+        self.max_switches_per_window = max(1, int(max_switches_per_window))
+        self.circuit_open_seconds = max(1, int(circuit_open_seconds))
         self.now_fn = now_fn or time.monotonic
         self.sleep_fn = sleep_fn or time.sleep
         self.random_fn = random_fn or random.uniform
         self.logger = logger or log
         self.login_times = []
+        self.switch_times = []
         self.failure_streaks = {}
         self.cooldown_until = {}
         self.defer_cycles = {}
+        self.circuit_open = False
+        self.circuit_open_until = 0.0
+        self.circuit_open_reason = ""
+        self.recovery_probe_pending = False
 
     def _prune(self):
         cutoff = self.now_fn() - self.login_window_seconds
         self.login_times = [stamp for stamp in self.login_times if stamp > cutoff]
+        self.switch_times = [stamp for stamp in self.switch_times if stamp > cutoff]
+
+    def _open_circuit(self, reason):
+        self._prune()
+        now = self.now_fn()
+        self.circuit_open = True
+        self.circuit_open_until = now + self.circuit_open_seconds
+        self.circuit_open_reason = reason
+        self.recovery_probe_pending = False
+        self.logger(
+            "ERROR",
+            "CIRCUIT_OPEN 熔断已开启: reason=%s cooldown=%ds logins=%d/%d switches=%d/%d window=%ds (停止自动重认证与切网)"
+            % (reason, self.circuit_open_seconds, len(self.login_times),
+               self.max_logins_per_window, len(self.switch_times),
+               self.max_switches_per_window, self.login_window_seconds),
+        )
+
+    def is_circuit_open(self):
+        """返回 (是否熔断中, 剩余冷却秒数, 熔断原因)；到期自动解除并置位单次恢复探测。"""
+        if not self.circuit_open:
+            return False, 0, ""
+        now = self.now_fn()
+        if now >= self.circuit_open_until:
+            reason = self.circuit_open_reason
+            self.circuit_open = False
+            self.circuit_open_until = 0.0
+            self.circuit_open_reason = ""
+            self._prune()
+            self.recovery_probe_pending = (
+                len(self.login_times) >= self.max_logins_per_window
+                or len(self.switch_times) >= self.max_switches_per_window
+            )
+            self.logger(
+                "INFO",
+                "CIRCUIT_OPEN 熔断已解除: trigger=cooldown_expired detail=%s，执行单次恢复探测" % reason,
+            )
+            return False, 0, ""
+        remaining = max(0, int(round(self.circuit_open_until - now)))
+        return True, remaining, self.circuit_open_reason
+
+    def notify_link_reconnected(self, channel, old_ip, new_ip):
+        """检测到物理链路/IP 恢复事件时，提前解除 CIRCUIT_OPEN 并允许单次恢复探测。"""
+        if not self.circuit_open:
+            return False
+        self.circuit_open = False
+        self.circuit_open_until = 0.0
+        self.circuit_open_reason = ""
+        self.recovery_probe_pending = True
+        self.logger(
+            "INFO",
+            "CIRCUIT_OPEN 熔断已解除: trigger=link_reconnect channel=%s ip=%s->%s，执行单次恢复探测"
+            % (channel, old_ip or "none", new_ip),
+        )
+        return True
+
+    def can_switch(self, target_channel=""):
+        open_now, remaining, reason = self.is_circuit_open()
+        if open_now:
+            return False, "CIRCUIT_OPEN 熔断冷却中 (%ds): %s" % (remaining, reason)
+        self._prune()
+        if len(self.switch_times) >= self.max_switches_per_window:
+            reason = "switch_limit_reached (%d/%d in %ds, target=%s)" % (
+                len(self.switch_times), self.max_switches_per_window,
+                self.login_window_seconds, target_channel or "?")
+            self._open_circuit(reason)
+            return False, "CIRCUIT_OPEN 切换频次达上限: %s" % reason
+        return True, ""
+
+    def record_switch(self):
+        self._prune()
+        self.switch_times.append(self.now_fn())
 
     def can_login(self, channel):
+        open_now, remaining, reason = self.is_circuit_open()
+        if open_now:
+            return False, "CIRCUIT_OPEN 熔断冷却中 (%ds): %s" % (remaining, reason)
         self._prune()
         if self.now_fn() < self.cooldown_until.get(channel, 0):
             return False, "通道 %s 冷却中至 %.1f" % (
                 channel, self.cooldown_until.get(channel, 0))
-        if len(self.login_times) >= self.max_logins_per_window:
-            return False, "%s 秒登录窗口已达 %d 次，硬熔断" % (
+        if not self.recovery_probe_pending and len(self.login_times) >= self.max_logins_per_window:
+            reason = "login_limit_reached (%d/%d in %ds)" % (
+                len(self.login_times), self.max_logins_per_window, self.login_window_seconds)
+            self._open_circuit(reason)
+            return False, "CIRCUIT_OPEN %s 秒登录窗口已达 %d 次，硬熔断" % (
                 self.login_window_seconds, self.max_logins_per_window)
         return True, ""
 
@@ -1072,11 +1342,19 @@ class WindowsLoginGuard:
         self.cooldown_until[channel] = self.now_fn() + delay
         self.logger("WARN", "通道 %s 登录失败，进入 %ds 冷却（连续 %d 次）" % (
             channel, delay, streak))
+        self._prune()
+        if self.recovery_probe_pending:
+            self.recovery_probe_pending = False
+            self._open_circuit("recovery_login_failed")
+        elif len(self.login_times) >= self.max_logins_per_window:
+            self._open_circuit("login_limit_reached (%d/%d in %ds)" % (
+                len(self.login_times), self.max_logins_per_window, self.login_window_seconds))
 
     def mark_healthy(self, channel):
         self.failure_streaks.pop(channel, None)
         self.cooldown_until.pop(channel, None)
         self.defer_cycles.pop(channel, None)
+        self.recovery_probe_pending = False
 
     def before_login(self, channel, local_ip, settings, *, probe_fn=None):
         """返回 (允许登录, 原因, 已由其他设备恢复在线)。"""
@@ -1085,7 +1363,9 @@ class WindowsLoginGuard:
             return False, reason, False
 
         is_nat = bool(nau_core and nau_core._is_nat_private_ip(local_ip))
-        mode = str(settings.get("WIRED_AUTH_MODE", "auto") or "auto").lower()
+        mode = str(settings.get("WIRED_AUTH_MODE", "auto") or "auto").strip().lower()
+        if channel == "wired" and mode == "passive":
+            return False, "有线被动观察模式 (passive)，禁止在有线口发起门户认证", False
         if channel == "wired" and is_nat and mode == "standby":
             count = self.defer_cycles.get(channel, 0) + 1
             self.defer_cycles[channel] = count
@@ -1101,10 +1381,14 @@ class WindowsLoginGuard:
             delay = max(0.0, float(self.random_fn(0, jitter)))
             self.sleep_fn(delay)
             probe = probe_fn or check_external_probe
-            try:
-                ok, message = probe(settings.get("DETECT_URL", ""), source_ip=local_ip)
-            except Exception as exc:
-                ok, message = False, str(exc)
+            urls = _effective_detect_urls(settings.get("DETECT_URL", ""), settings)
+            if len(urls) == 1:
+                try:
+                    ok, message = probe(urls[0], source_ip=local_ip)
+                except Exception as exc:
+                    ok, message = False, str(exc)
+            else:
+                ok, message = check_external_probes(urls, source_ip=local_ip, probe_fn=probe)
             if ok:
                 self.mark_healthy(channel)
                 return False, "错峰复核已恢复在线，跳过登录: %s" % message, True
@@ -1250,6 +1534,8 @@ class WindowsFailoverController:
         self.wired_fail_cycles = 0
         self.released_wlan_ip = None
         self._last_wlan_ip = None
+        self._last_eth_ip = None
+        self._active_channel = None
         self.disconnect_fail_count = 0
         self.disconnect_retry_at = None
         self.wlan_degraded_cycles = 0
@@ -1261,6 +1547,8 @@ class WindowsFailoverController:
         self._degraded_pending = False
         self._last_step_healthy = False
         self._failure_streak = 0
+        self._last_wlan_cred_warning = ""
+        self._passive_cleanup_skip_logged = False
 
     def _adapters(self):
         return (self.adapter_fn or get_all_adapters)()
@@ -1328,7 +1616,11 @@ class WindowsFailoverController:
         self._reset_disconnect_backoff()
         self.logger("INFO", "WLAN 已确认断开")
         probe = self.probe_fn or check_external_probe
-        probe_ok, probe_msg = probe(detect_url, source_ip=eth_ip, timeout=5)
+        urls = _effective_detect_urls(detect_url, self.settings)
+        if len(urls) == 1:
+            probe_ok, probe_msg = probe(urls[0], source_ip=eth_ip, timeout=5)
+        else:
+            probe_ok, probe_msg = check_external_probes(urls, source_ip=eth_ip, timeout=5, probe_fn=probe)
         if probe_ok:
             self.logger("INFO", "WLAN 断开后有线路由外网探针正常: %s" % probe_msg)
             return
@@ -1336,6 +1628,30 @@ class WindowsFailoverController:
             wlan_profile, probe_msg))
         (self.connect_fn or connect_wlan)(wlan_profile)
         self.wired_healthy_cycles = 0
+
+    def _probe_wired_passive(self, eth_ip, detect_url, settings):
+        """passive 模式专用：仅执行多点外网真实探针（绑定有线源 IP），绝不调用 online_list。"""
+        probe = self.probe_fn or check_external_probe
+        urls = _effective_detect_urls(detect_url, settings)
+        if len(urls) == 1:
+            try:
+                ok, message = probe(urls[0], source_ip=eth_ip)
+                return bool(ok), str(message or "")
+            except Exception as exc:
+                return False, "external probe error: %s" % exc
+        try:
+            ok, message = check_external_probes(urls, source_ip=eth_ip, probe_fn=probe)
+            return bool(ok), str(message or "")
+        except Exception as exc:
+            return False, "external probe error: %s" % exc
+
+    def _warn_wlan_credentials_once(self, settings):
+        _u, _p, _ded, warning = _resolve_channel_credentials(settings, channel="wlan")
+        if warning and warning != self._last_wlan_cred_warning:
+            self._last_wlan_cred_warning = warning
+            self.logger("WARN", warning)
+        elif not warning:
+            self._last_wlan_cred_warning = ""
 
     def _evaluate(self, portal_ip, local_ip, detect_url, settings):
         return (self.evaluate_fn or evaluate_link_state)(
@@ -1351,23 +1667,27 @@ class WindowsFailoverController:
         (self.cleanup_fn or session_cleanup)(adapter_key, current_ip, settings)
 
     def _login_channel(self, channel, portal_ip, local_ip, settings):
+        acct_label = _mask_account(settings.get("USERNAME", ""))
         allowed, reason, already_online = self.guard.before_login(
             channel, local_ip, settings, probe_fn=self.probe_fn)
         if already_online:
             self.guard.mark_healthy(channel)
             return True, reason
         if not allowed:
-            self.logger("INFO", "%s 门户登录跳过: %s" % (channel, reason))
+            self.logger("INFO", "%s 门户登录跳过 (ip=%s, account=%s): %s" % (
+                channel, local_ip, acct_label, reason))
             return False, reason
         self.guard.record_login(channel)
         login = self.login_fn or portal_login
         ok, message = login(portal_ip, local_ip, settings, bind_source=True)
         if ok:
             self.guard.mark_healthy(channel)
-            self.logger("INFO", "%s 门户登录成功: %s" % (channel, message))
+            self.logger("INFO", "%s 门户登录成功 (ip=%s, account=%s): %s" % (
+                channel, local_ip, acct_label, message))
             return True, message
         self.guard.record_failure(channel)
-        self.logger("ERROR", "%s 门户登录失败: %s" % (channel, message))
+        self.logger("ERROR", "%s 门户登录失败 (ip=%s, account=%s): %s" % (
+            channel, local_ip, acct_label, message))
         return False, message
 
     def _release_wlan_session(self, settings, wlan_name, wlan_info, curr_ssid=None,
@@ -1384,31 +1704,40 @@ class WindowsFailoverController:
             return
         if wlan_ip == self.released_wlan_ip:
             return
+        wlan_settings = channel_settings(settings, "wlan")
+        wlan_account = wlan_settings.get("USERNAME", "")
+        acct_label = _mask_account(wlan_account)
         portal_check = self.portal_check_fn or check_portal_online
         state, row, reason = portal_check(
-            settings["PORTAL_IP"], wlan_ip, bind_source=True, settings=settings)
+            settings["PORTAL_IP"], wlan_ip, bind_source=True, settings=wlan_settings)
         if state == NO_SESSION:
             self.released_wlan_ip = wlan_ip
+            self.logger("INFO", "无线直连会话复核已下线: channel=wlan, ip=%s, account=%s" % (
+                wlan_ip, acct_label))
             return
         if state != SESSION_ACTIVE:
-            self.logger("WARN", "无线直连会话释放前复核失败，暂不注销: %s" % reason)
+            self.logger("WARN", "无线直连会话释放前复核失败 (channel=wlan, ip=%s, account=%s)，暂不注销: %s" % (
+                wlan_ip, acct_label, reason))
             return
         mac = (self.mac_fn or get_local_mac)(wlan_name) or (row or {}).get("online_mac", "")
         if not mac:
-            self.logger("WARN", "无线直连会话 %s 无 MAC，拒绝注销" % wlan_ip)
+            self.logger("WARN", "无线直连会话 %s (account=%s) 无 MAC，拒绝注销" % (wlan_ip, acct_label))
             return
         try:
             ok, message = nau_core.logout(
                 wlan_ip, mac, api_base=portal_api_base(settings),
-                account=settings.get("USERNAME", ""))
+                account=wlan_account)
         except Exception as exc:
-            self.logger("WARN", "释放无线直连会话异常: %s" % exc)
+            self.logger("WARN", "释放无线直连会话异常 (channel=wlan, ip=%s, account=%s): %s" % (
+                wlan_ip, acct_label, exc))
             return
         if ok:
             self.released_wlan_ip = wlan_ip
-            self.logger("INFO", "已定向释放无线直连会话 %s: %s" % (wlan_ip, message))
+            self.logger("INFO", "已定向释放无线直连会话 (channel=wlan, ip=%s, account=%s): %s" % (
+                wlan_ip, acct_label, message))
         else:
-            self.logger("WARN", "无线直连会话 %s 释放未确认: %s" % (wlan_ip, message))
+            self.logger("WARN", "无线直连会话释放未确认 (channel=wlan, ip=%s, account=%s): %s" % (
+                wlan_ip, acct_label, message))
 
     def _maybe_optimize_ap(self, settings, wlan_info):
         if not settings.get("ENABLE_AP_OPTIMIZE", False):
@@ -1444,11 +1773,12 @@ class WindowsFailoverController:
         self.sleep_fn(3)
         new_ip = (self._adapters().get(settings["WLAN_NAME"]) or {}).get("ip")
         if new_ip:
+            wlan_settings = channel_settings(settings, "wlan")
             state, _msg = self._evaluate(
-                settings["PORTAL_IP"], new_ip, settings["DETECT_URL"], settings)
+                settings["PORTAL_IP"], new_ip, settings["DETECT_URL"], wlan_settings)
             if state == LINK_NEED_LOGIN:
-                self._login_channel("wlan", settings["PORTAL_IP"], new_ip, settings)
-            self._cleanup(settings["WLAN_NAME"], new_ip, settings)
+                self._login_channel("wlan", settings["PORTAL_IP"], new_ip, wlan_settings)
+            self._cleanup(settings["WLAN_NAME"], new_ip, wlan_settings)
 
     def step(self, settings):
         """执行一个完整调度周期；任一通道可用返回 True。"""
@@ -1461,39 +1791,85 @@ class WindowsFailoverController:
                 1, int(settings.get("LOGIN_WINDOW_SECONDS", 600) or 600))
             self.guard.max_logins_per_window = max(
                 1, int(settings.get("MAX_LOGINS_PER_WINDOW", 3) or 3))
+            self.guard.max_switches_per_window = max(
+                1, int(settings.get("MAX_SWITCHES_PER_WINDOW", 2) or 2))
+            self.guard.circuit_open_seconds = max(
+                1, int(settings.get("CIRCUIT_OPEN_SECONDS", 600) or 600))
         eth_name = settings["ETH_NAME"]
         wlan_name = settings["WLAN_NAME"]
         wlan_profile = settings["WLAN_PROFILE"]
         portal_ip = settings["PORTAL_IP"]
         detect_url = settings["DETECT_URL"]
+        wired_mode = _normalize_wired_auth_mode(settings.get("WIRED_AUTH_MODE", "auto"))
+        self._warn_wlan_credentials_once(settings)
+        wlan_settings = channel_settings(settings, "wlan")
+        wlan_acct_label = _mask_account(wlan_settings.get("USERNAME", ""))
         adapters = self._adapters()
         eth_info = adapters.get(eth_name, {"state": "disconnected", "ip": None})
         wlan_info = adapters.get(wlan_name, {"state": "disconnected", "ip": None})
+        current_eth_ip = str((eth_info or {}).get("ip") or "") if eth_info.get("state") == "connected" else ""
         current_wlan_ip = str((wlan_info or {}).get("ip") or "")
+
+        if self._last_eth_ip is not None and current_eth_ip and current_eth_ip != self._last_eth_ip:
+            self.guard.notify_link_reconnected("wired", self._last_eth_ip, current_eth_ip)
+        self._last_eth_ip = current_eth_ip
+
         if current_wlan_ip != self._last_wlan_ip:
+            if self._last_wlan_ip is not None and current_wlan_ip:
+                self.guard.notify_link_reconnected("wlan", self._last_wlan_ip, current_wlan_ip)
             self.released_wlan_ip = None
             self._last_wlan_ip = current_wlan_ip
             self._reset_disconnect_backoff()
         if wlan_info.get("state") != "connected":
             self._reset_disconnect_backoff()
 
+        if hasattr(self.guard, "is_circuit_open"):
+            circuit_open, remaining, reason = self.guard.is_circuit_open()
+            if circuit_open:
+                self.logger(
+                    "WARN",
+                    "CIRCUIT_OPEN 熔断冷却中: reason=%s remaining=%ds logins=%d/%d switches=%d/%d (跳过自动重认证与切网)"
+                    % (reason, remaining, len(getattr(self.guard, "login_times", ())),
+                       getattr(self.guard, "max_logins_per_window", 0),
+                       len(getattr(self.guard, "switch_times", ())),
+                       getattr(self.guard, "max_switches_per_window", 0)),
+                )
+                return self._step_result(False)
+
         wired_healthy = False
         degraded_pending = False
         if eth_info.get("state") == "connected" and eth_info.get("ip"):
-            state, reason = self._evaluate(portal_ip, eth_info["ip"], detect_url, settings)
-            if state == LINK_HEALTHY:
-                wired_healthy = True
-            elif state == LINK_NEED_LOGIN:
-                wired_healthy, _reason = self._login_channel(
-                    "wired", portal_ip, eth_info["ip"], settings)
+            if wired_mode == "passive":
+                probe_ok, probe_msg = self._probe_wired_passive(
+                    eth_info["ip"], detect_url, settings)
+                if probe_ok:
+                    wired_healthy = True
+                else:
+                    self.wired_fail_cycles += 1
+                    threshold = max(1, int(settings.get("FAIL_THRESHOLD", 2) or 2))
+                    if self.wired_is_healthy and self.wired_fail_cycles < threshold:
+                        degraded_pending = True
+                        wired_healthy = self.wired_is_healthy
+                    self.logger(
+                        "WARN",
+                        "有线被动观察外网探针失败 (%d/%d, mode=passive, ip=%s): %s；不发起有线认证"
+                        % (self.wired_fail_cycles, threshold, eth_info["ip"], probe_msg),
+                    )
             else:
-                self.wired_fail_cycles += 1
-                threshold = max(1, int(settings.get("FAIL_THRESHOLD", 2) or 2))
-                if self.wired_is_healthy and self.wired_fail_cycles < threshold:
-                    degraded_pending = True
-                    wired_healthy = self.wired_is_healthy
-                self.logger("WARN", "有线通道劣化 (%d/%d): %s; %s" % (
-                    self.wired_fail_cycles, threshold, state, reason))
+                state, reason = self._evaluate(portal_ip, eth_info["ip"], detect_url, settings)
+                if state == LINK_HEALTHY:
+                    wired_healthy = True
+                elif state == LINK_NEED_LOGIN:
+                    wired_healthy, _reason = self._login_channel(
+                        "wired", portal_ip, eth_info["ip"], settings)
+                else:
+                    self.wired_fail_cycles += 1
+                    threshold = max(1, int(settings.get("FAIL_THRESHOLD", 2) or 2))
+                    if self.wired_is_healthy and self.wired_fail_cycles < threshold:
+                        degraded_pending = True
+                        wired_healthy = self.wired_is_healthy
+                    self.logger("WARN", "有线通道劣化 (%d/%d): %s; %s" % (
+                        self.wired_fail_cycles, threshold, state, reason))
         else:
             self.wired_fail_cycles = 0
 
@@ -1503,22 +1879,38 @@ class WindowsFailoverController:
             return self._step_result(wired_healthy)
 
         if wired_healthy:
+            switching_back = self._active_channel == "wlan"
+            if switching_back and hasattr(self.guard, "can_switch"):
+                can_sw, sw_reason = self.guard.can_switch("wired")
+                if not can_sw:
+                    self.logger("WARN", "有线回切被拦截: %s" % sw_reason)
+                    return self._step_result(False)
+                self.guard.record_switch()
+            self._active_channel = "wired"
             self.wired_is_healthy = True
             self.wired_fail_cycles = 0
             self.wired_healthy_cycles += 1
             self.guard.mark_healthy("wired")
+            if switching_back:
+                self.logger("INFO", "有线恢复并切回主通道: channel=wired, ip=%s, mode=%s, wlan_account=%s" % (
+                    eth_info["ip"], wired_mode, wlan_acct_label))
             if settings.get("MANAGE_ROUTE_METRIC", True):
                 self._metric(eth_name, eth_info, 25)
                 if wlan_info.get("state") == "connected" and wlan_info.get("ip"):
                     self._metric(wlan_name, wlan_info, 45)
-            self._cleanup(eth_name, eth_info["ip"], settings)
+            if wired_mode == "passive":
+                if not self._passive_cleanup_skip_logged:
+                    self._passive_cleanup_skip_logged = True
+                    self.logger("INFO", "wired_auth_mode=passive，跳过有线口基于账号的会话清理")
+            else:
+                self._cleanup(eth_name, eth_info["ip"], settings)
             wlan_detail = self._wlan_detail()
             curr_ssid = wlan_detail.get("ssid")
             wlan_ip = str((wlan_info or {}).get("ip") or "")
             stable_target = max(1, int(settings.get("WIRED_STABLE_CYCLES", 2) or 2))
             if self.wired_healthy_cycles <= stable_target or self.wired_healthy_cycles % 20 == 0:
-                self.logger("INFO", "WIRED OK (ip=%s, stable_cycles=%d/%d)" % (
-                    eth_info["ip"], self.wired_healthy_cycles, stable_target))
+                self.logger("INFO", "WIRED OK (ip=%s, mode=%s, stable_cycles=%d/%d)" % (
+                    eth_info["ip"], wired_mode, self.wired_healthy_cycles, stable_target))
             if self.wired_healthy_cycles >= stable_target:
                 self._release_wlan_session(settings, wlan_name, wlan_info, curr_ssid,
                                            wlan_detail=wlan_detail)
@@ -1530,6 +1922,17 @@ class WindowsFailoverController:
                             wlan_name, wlan_profile, eth_info["ip"], detect_url)
             return self._step_result(True)
 
+        entering_wlan = self._active_channel != "wlan"
+        if self._active_channel == "wired" and hasattr(self.guard, "can_switch"):
+            can_sw, sw_reason = self.guard.can_switch("wlan")
+            if not can_sw:
+                self.logger("WARN", "切往无线兜底被拦截: %s" % sw_reason)
+                return self._step_result(False)
+            self.guard.record_switch()
+        self._active_channel = "wlan"
+        if entering_wlan:
+            self.logger("INFO", "切入无线兜底通道: channel=wlan, wired_mode=%s, wlan_ip=%s, account=%s" % (
+                wired_mode, current_wlan_ip or "pending", wlan_acct_label))
         self.wired_is_healthy = False
         self.wired_healthy_cycles = 0
         self._reset_disconnect_backoff()
@@ -1575,9 +1978,9 @@ class WindowsFailoverController:
                 if nau_core is not None and nau_core._is_nat_private_ip(wlan_ip):
                     portal_check = self.portal_check_fn or check_portal_online
                     state, _row, reason = portal_check(
-                        portal_ip, wlan_ip, bind_source=True, settings=settings)
+                        portal_ip, wlan_ip, bind_source=True, settings=wlan_settings)
                     if state == NO_SESSION:
-                        ok, _msg = self._login_channel("wlan", portal_ip, wlan_ip, settings)
+                        ok, _msg = self._login_channel("wlan", portal_ip, wlan_ip, wlan_settings)
                         return self._step_result(ok)
                 self.logger("WARN", "用户当前 Wi-Fi %s 不通且不是可登录的路由器内网，保持等待: %s" % (
                     known_name or "未知", probe_msg))
@@ -1603,17 +2006,18 @@ class WindowsFailoverController:
         if settings.get("MANAGE_ROUTE_METRIC", True):
             self._metric(wlan_name, wlan_info, 25)
         self.released_wlan_ip = None
-        state, reason = self._evaluate(portal_ip, wlan_ip, detect_url, settings)
+        state, reason = self._evaluate(portal_ip, wlan_ip, detect_url, wlan_settings)
         if state == LINK_HEALTHY:
             self.guard.mark_healthy("wlan")
         elif state == LINK_NEED_LOGIN:
-            ok, _reason = self._login_channel("wlan", portal_ip, wlan_ip, settings)
+            ok, _reason = self._login_channel("wlan", portal_ip, wlan_ip, wlan_settings)
             if not ok:
                 return self._step_result(False)
         else:
-            self.logger("WARN", "无线通道 %s: %s；本轮不重复登录" % (state, reason))
+            self.logger("WARN", "无线通道 %s (ip=%s, account=%s): %s；本轮不重复登录" % (
+                state, wlan_ip, wlan_acct_label, reason))
             return self._step_result(False)
-        self._cleanup(wlan_name, wlan_ip, settings)
+        self._cleanup(wlan_name, wlan_ip, wlan_settings)
         self._maybe_optimize_ap(settings, wlan_info)
         return self._step_result(True)
 
@@ -1650,6 +2054,7 @@ def session_cleanup(adapter_key, current_ip, settings):
         return
 
     try:
+        is_dedicated = bool(settings.get("_CHANNEL_DEDICATED_ACCOUNT", False))
         nau_core.cleanup_stale(
             adapter_key,
             current_ip,
@@ -1659,6 +2064,7 @@ def session_cleanup(adapter_key, current_ip, settings):
             enabled=bool(settings.get("ENABLE_SESSION_CLEANUP", True)),
             recent_max=int(settings.get("RECENT_IPS_MAX", 5) or 5),
             logger=CoreLoggerBridge(),
+            migrate_legacy=(not is_dedicated),
         )
     except Exception as e:
         log("WARN", "[会话交接] 定向清理异常，本次跳过: %s" % e)
@@ -1667,13 +2073,28 @@ def log_startup_banner(settings):
     """输出启动横幅：网卡、门户端点、按网卡分别取到的 MAC、依赖模块状态。"""
     log("INFO", "========================================================")
     log("INFO", "NAU-AutoLogin Daemon started (Windows Desktop)")
-    log("INFO", "Config: ETH=%s, WLAN=%s, Profile=%s" % (
-        settings["ETH_NAME"], settings["WLAN_NAME"], settings["WLAN_PROFILE"]))
+    log("INFO", "Config: ETH=%s, WLAN=%s, Profile=%s, wired_auth_mode=%s" % (
+        settings["ETH_NAME"], settings["WLAN_NAME"], settings["WLAN_PROFILE"],
+        settings.get("WIRED_AUTH_MODE", "auto")))
+    if settings.get("WIRED_AUTH_MODE_WARNING"):
+        log("WARN", settings["WIRED_AUTH_MODE_WARNING"])
+    wlan_user, _wlan_pass, wlan_dedicated, wlan_warn = _resolve_channel_credentials(
+        settings, channel="wlan")
+    acct_summary = _mask_account(settings.get("USERNAME", ""))
+    if wlan_dedicated:
+        acct_summary += ", WlanUser=%s(dedicated)" % _mask_account(wlan_user)
     log("INFO", "Portal IP=%s, API=%s, AC=%s, User=%s" % (
         settings["PORTAL_IP"], settings["PORTAL_API"],
-        settings["WLAN_AC_IP"], settings["USERNAME"]))
+        settings["WLAN_AC_IP"], acct_summary))
+    if wlan_warn:
+        log("WARN", wlan_warn)
     # MAC 按网卡名分别取值（F12：uuid.getnode() 在双网卡机器上会取错网卡）
     log("INFO", "Local MAC: %s" % get_adapter_mac_overview(settings))
+    log("INFO", "Probes: [%s]" % ", ".join(settings.get("DETECT_URLS") or (settings["DETECT_URL"],)))
+    log("INFO", "Guard: max_logins=%s/%ss, max_switches=%s/%ss, circuit_open=%ss" % (
+        settings["MAX_LOGINS_PER_WINDOW"], settings["LOGIN_WINDOW_SECONDS"],
+        settings["MAX_SWITCHES_PER_WINDOW"], settings["LOGIN_WINDOW_SECONDS"],
+        settings["CIRCUIT_OPEN_SECONDS"]))
     log("INFO", "AP Optimize Enabled=%s (weak_threshold=%s%%, hysteresis=%s%%)" % (
         settings["ENABLE_AP_OPTIMIZE"], settings["WEAK_SIGNAL_THRESHOLD"],
         settings["HYSTERESIS_MARGIN"]))

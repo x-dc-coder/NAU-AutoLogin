@@ -68,6 +68,12 @@ jobs:
                nau_portal_login.py diagnose.py \
                linux deploy deploy.yml .env.example README.md requirements.txt
           tar -tzf "$TAR" | head -20
+          # 生成标准 sha256sum 格式（<64-hex>  <basename>），供 dc-pi 自动更新器直连校验
+          (
+            cd "$(dirname "$TAR")"
+            sha256sum "$(basename "$TAR")" > "$(basename "$TAR").sha256"
+          )
+          cat "${TAR}.sha256"
           echo "TAR_NAME=$TAR" >> "$GITHUB_ENV"
 
       - name: 契约预检（deploy.yml 完整性 + 包结构 + tag 格式）
@@ -75,11 +81,32 @@ jobs:
           VER: ${{ steps.version.outputs.tag }}
         run: |
           python3 - <<'CHECK'
-          import os, re, tarfile
+          import hashlib, os, re, tarfile
           tar = os.environ["TAR_NAME"]
           ver = os.environ.get("VER", "")
           assert re.match(r"^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$", ver), f"tag 必须是 SemVer: {ver}"
           assert os.path.exists("deploy.yml"), "缺少 deploy.yml"
+          # 校验 .sha256 资产存在、首字段为 64 位 hex、文件名匹配且与 tarball 摘要一致
+          sha_path = f"{tar}.sha256"
+          assert os.path.isfile(sha_path), f"缺少校验和文件: {sha_path}"
+          with open(sha_path, encoding="utf-8") as fh:
+              sha_line = fh.read().strip()
+          sha_parts = sha_line.split()
+          assert len(sha_parts) >= 2, f".sha256 格式异常（期望 '<64-hex>  <basename>'）: {sha_line!r}"
+          digest, recorded_name = sha_parts[0], sha_parts[1].lstrip("*")
+          assert re.match(r"^[0-9a-fA-F]{64}$", digest), f".sha256 首字段不是 64 位 hex: {digest!r}"
+          assert recorded_name == os.path.basename(tar), (
+              f".sha256 文件名与产物不一致: {recorded_name!r} != {os.path.basename(tar)!r}"
+          )
+          h = hashlib.sha256()
+          with open(tar, "rb") as fh:
+              for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                  h.update(chunk)
+          actual_digest = h.hexdigest()
+          assert digest.lower() == actual_digest, (
+              f".sha256 摘要不匹配: 记录={digest} 实际={actual_digest}"
+          )
+          print(f"SHA256 校验通过: {actual_digest}  {os.path.basename(tar)}")
           # 必须与 deploy.yml 的 contract.required_paths 保持同步；
           # 少了 nau_core.py / nau_auth.py 会让 CI 全绿而安装必挂（历史缺陷 D1）。
           need = ["session_manager.py", "nau_core.py", "nau_auth.py",
@@ -127,6 +154,7 @@ jobs:
             其他变更: *
           files: |
             dist/nau-autologin-*.tar.gz
+            dist/nau-autologin-*.tar.gz.sha256
 
       - name: Write Release Summary
         if: always() && steps.kataribe.outputs.description != ''

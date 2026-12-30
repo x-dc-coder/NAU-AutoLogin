@@ -110,10 +110,19 @@ DEFAULT_PORTAL_API: Final = getattr(
 DEFAULT_AC_IP: Final = getattr(nau_core, "DEFAULT_AC_IP", "10.255.255.22")
 DEFAULT_AC_NAME: Final = getattr(nau_core, "DEFAULT_AC_NAME", "bras")
 
-DEFAULT_DETECT_URL: Final = "http://connect.rom.miui.com/generate_204"
+DEFAULT_DETECT_URL: Final = getattr(
+    nau_core, "DEFAULT_DETECT_URL", "http://connect.rom.miui.com/generate_204")
+DEFAULT_DETECT_URLS: Final = tuple(getattr(
+    nau_core, "DEFAULT_DETECT_URLS",
+    ("http://connect.rom.miui.com/generate_204", "http://cp.cloudflare.com/generate_204")))
 # 2026-11-19 实测: IPv4 上游出现 12%~14% 丢包、200ms+ RTT, 而 IPv6 0 丢包 16ms。
 # v4 探针失败时补测 v6, 避免把"v4 路径劣化"误判成"断网"从而触发多余登录。
 DEFAULT_DETECT_URL_V6: Final = "http://cp.cloudflare.com/generate_204"
+DEFAULT_PROBE_FAIL_THRESHOLD: Final = 3
+DEFAULT_LOGIN_WINDOW_SECONDS: Final = 600
+DEFAULT_MAX_LOGINS_PER_WINDOW: Final = 4
+DEFAULT_MAX_SWITCHES_PER_WINDOW: Final = 2
+DEFAULT_CIRCUIT_OPEN_SECONDS: Final = 600
 # 传输层异常元组: 探针与判活的"网络失败"必须被显式捕获并转成可读原因,
 # 绝不能让 nau_core.TransportError 逃逸成周期异常。nau_core 缺失时退化为内置异常类。
 _TRANSPORT_ERRORS: Final = ((nau_core.TransportError,) if nau_core is not None else ()) + (
@@ -137,6 +146,8 @@ class CycleResult(enum.Enum):
     ALREADY_ONLINE = "already_online"  # 门户侧本就在线, 无需登录 (等价健康)
     LOGIN_FAIL = "login_fail"    # 触发登录但失败
     NO_LINK = "no_link"          # 无到门户的路由 (wlan 未连上/链路未就绪)
+    DEGRADED = "degraded"        # 连续探测失败尚未达到防抖阈值, 暂不触发认证
+    CIRCUIT_OPEN = "circuit_open"  # 熔断冷却中, 停止自动重认证与切网
 
 
 @dataclass(frozen=True, **_DATACLASS_SLOTS)
@@ -159,12 +170,17 @@ class FailoverSettings:
     fail_threshold: int = 2
     link_fail_threshold: int = 2
     auth_fail_threshold: int = 2
+    probe_fail_threshold: int = DEFAULT_PROBE_FAIL_THRESHOLD
     wired_stable_cycles: int = 2
     auto_failback: bool = True
     cooldown_seconds: int = 120
     max_cooldown_seconds: int = 600
     ban_cooldown_seconds: int = 900
     max_ban_cooldown_seconds: int = 3600
+    login_window_seconds: int = DEFAULT_LOGIN_WINDOW_SECONDS
+    max_logins_per_window: int = DEFAULT_MAX_LOGINS_PER_WINDOW
+    max_switches_per_window: int = DEFAULT_MAX_SWITCHES_PER_WINDOW
+    circuit_open_seconds: int = DEFAULT_CIRCUIT_OPEN_SECONDS
     manage_route_metric: bool = True
     primary_route_metric: int = 100
     backup_route_metric: int = 600
@@ -189,6 +205,8 @@ class Settings:
     # 需求 2: 验证码重试上限 (每次重试都重取 execution/salt, 见 nau_auth)
     max_captcha_retry: int = 15
     failover: FailoverSettings = FailoverSettings()
+    detect_urls: tuple = ()
+    probe_fail_threshold: int = DEFAULT_PROBE_FAIL_THRESHOLD
 
 
 def log(level, msg):
@@ -282,11 +300,36 @@ def _env_candidates():
     return candidates
 
 
+def _parse_detect_urls(raw_urls=None, legacy_url=""):
+    """解析多点探针 URL 列表；优先委托 nau_core.parse_detect_urls。"""
+    parser = getattr(nau_core, "parse_detect_urls", None)
+    if parser is not None:
+        return parser(raw_urls, legacy_url=legacy_url, default_urls=DEFAULT_DETECT_URLS)
+    candidates = []
+    if isinstance(raw_urls, (list, tuple, set)):
+        items = raw_urls
+    elif raw_urls is not None:
+        items = [raw_urls]
+    else:
+        items = []
+    for item in items:
+        for part in re.split(r"[,;\r\n]+", str(item or "")):
+            cleaned = part.strip()
+            if cleaned and cleaned not in candidates:
+                candidates.append(cleaned)
+    if candidates:
+        return tuple(candidates)
+    single = str(legacy_url or "").strip()
+    if single:
+        return (single,)
+    return DEFAULT_DETECT_URLS
+
+
 def load_settings(config_path=None):
     """config.ini ([portal] + [cas]) + 环境变量 -> Settings; 缺凭据抛 MissingCredentialError。
 
-    环境变量 NAU_PORTAL_IP / NAU_DETECT_URL / NAU_DETECT_URL_V6 / NAU_USE_PROXY 可覆盖配置,
-    便于 install.sh 与临时排障时不改配置文件。
+    环境变量 NAU_PORTAL_IP / NAU_DETECT_URLS / NAU_DETECT_URL / NAU_DETECT_URL_V6 / NAU_USE_PROXY
+    可覆盖配置, 便于 install.sh 与临时排障时不改配置文件。
     """
     load_env()
     cfg = configparser.ConfigParser()
@@ -305,15 +348,28 @@ def load_settings(config_path=None):
     portal_api = (os.environ.get("NAU_PORTAL_API", "").strip()
                   or cfg.get("portal", "portal_api", fallback="").strip()
                   or DEFAULT_PORTAL_API)
-    detect_url = (os.environ.get("NAU_DETECT_URL", "").strip()
-                  or cfg.get("portal", "detect_url", fallback="").strip()
-                  or DEFAULT_DETECT_URL)
+    raw_detect_urls = (os.environ.get("NAU_DETECT_URLS", "").strip()
+                       or cfg.get("portal", "detect_urls", fallback="").strip())
+    explicit_detect_url = (os.environ.get("NAU_DETECT_URL", "").strip()
+                           or cfg.get("portal", "detect_url", fallback="").strip())
+    detect_urls = _parse_detect_urls(raw_detect_urls, legacy_url=explicit_detect_url)
+    detect_url = detect_urls[0]
     detect_url_v6 = (os.environ.get("NAU_DETECT_URL_V6", "").strip()
                      or cfg.get("portal", "detect_url_v6", fallback="").strip()
                      or DEFAULT_DETECT_URL_V6)
     iface = (os.environ.get("NAU_IFACE", "").strip()
              or cfg.get("portal", "iface", fallback="").strip())
     interval = cfg.getint("portal", "check_interval", fallback=DEFAULT_CHECK_INTERVAL)
+
+    raw_probe_fail = (os.environ.get("NAU_FAILOVER_PROBE_FAIL_THRESHOLD", "").strip()
+                      or os.environ.get("NAU_PROBE_FAIL_THRESHOLD", "").strip()
+                      or cfg.get("failover", "probe_fail_threshold", fallback="").strip()
+                      or cfg.get("portal", "probe_fail_threshold", fallback="").strip())
+    try:
+        probe_fail_threshold = max(1, int(raw_probe_fail)) if raw_probe_fail else DEFAULT_PROBE_FAIL_THRESHOLD
+    except (TypeError, ValueError):
+        log("WARN", f"probe_fail_threshold 非法值 {raw_probe_fail!r}，回退默认值 {DEFAULT_PROBE_FAIL_THRESHOLD}")
+        probe_fail_threshold = DEFAULT_PROBE_FAIL_THRESHOLD
 
     # NAU_USE_PROXY 环境变量优先, 否则读 [cas] use_proxy (需求 1)
     use_proxy = _parse_bool(
@@ -323,7 +379,9 @@ def load_settings(config_path=None):
     if max_captcha_retry < 1:
         max_captcha_retry = 15
 
-    failover = _load_failover_settings(cfg, iface, use_proxy, max(MIN_CHECK_INTERVAL, interval))
+    failover = _load_failover_settings(
+        cfg, iface, use_proxy, max(MIN_CHECK_INTERVAL, interval),
+        default_probe_fail_threshold=probe_fail_threshold)
 
     username = os.environ.get("NAU_USERNAME", "").strip()
     password = os.environ.get("NAU_PASSWORD", "").strip()
@@ -342,10 +400,13 @@ def load_settings(config_path=None):
         use_proxy=use_proxy,
         max_captcha_retry=max_captcha_retry,
         failover=failover,
+        detect_urls=detect_urls,
+        probe_fail_threshold=failover.probe_fail_threshold,
     )
 
 
-def _load_failover_settings(cfg, iface, use_proxy, check_interval):
+def _load_failover_settings(cfg, iface, use_proxy, check_interval,
+                            default_probe_fail_threshold=DEFAULT_PROBE_FAIL_THRESHOLD):
     """解析可选 [failover] 与环境变量；非法配置安全关闭双通道。"""
     invalid = []
 
@@ -383,6 +444,7 @@ def _load_failover_settings(cfg, iface, use_proxy, check_interval):
         fail_threshold=number("fail_threshold", 2),
         link_fail_threshold=number("link_fail_threshold", 2),
         auth_fail_threshold=number("auth_fail_threshold", 2),
+        probe_fail_threshold=number("probe_fail_threshold", default_probe_fail_threshold),
         wired_stable_cycles=number("wired_stable_cycles", 2),
         auto_failback=_parse_bool(raw("auto_failback", "true"), True),
         cooldown_seconds=number("cooldown_seconds", 120),
@@ -391,6 +453,10 @@ def _load_failover_settings(cfg, iface, use_proxy, check_interval):
         ban_cooldown_seconds=number("ban_cooldown_seconds", 900),
         max_ban_cooldown_seconds=max(number("ban_cooldown_seconds", 900),
                                      number("max_ban_cooldown_seconds", 3600)),
+        login_window_seconds=number("login_window_seconds", DEFAULT_LOGIN_WINDOW_SECONDS),
+        max_logins_per_window=number("max_logins_per_window", DEFAULT_MAX_LOGINS_PER_WINDOW),
+        max_switches_per_window=number("max_switches_per_window", DEFAULT_MAX_SWITCHES_PER_WINDOW),
+        circuit_open_seconds=number("circuit_open_seconds", DEFAULT_CIRCUIT_OPEN_SECONDS),
         manage_route_metric=_parse_bool(raw("manage_route_metric", "true"), True),
         primary_route_metric=number("primary_route_metric", 100),
         backup_route_metric=number("backup_route_metric", 600),
@@ -422,6 +488,11 @@ def _load_failover_settings(cfg, iface, use_proxy, check_interval):
         return FailoverSettings(
             enabled=False, primary_iface=primary, backup_iface=backup,
             check_interval=settings.check_interval,
+            probe_fail_threshold=settings.probe_fail_threshold,
+            login_window_seconds=settings.login_window_seconds,
+            max_logins_per_window=settings.max_logins_per_window,
+            max_switches_per_window=settings.max_switches_per_window,
+            circuit_open_seconds=settings.circuit_open_seconds,
             login_jitter_seconds=settings.login_jitter_seconds)
     log("INFO", f"双通道已启用: primary={primary} backup={backup}")
     return settings
@@ -598,12 +669,17 @@ def _ipv6_opener(source_ipv6=""):
 
 
 def probe_internet(detect_url, portal_ip, *, timeout=PROBE_TIMEOUT,
-                   detect_url_v6="", source_ip=None, source_ipv6="",
-                   strict_source=False):
-    """外网连通探测 (带重定向拦截): 204=通; 200 且正文无门户特征=通; 302/超时=不通。
-    v4 优先; v4 失败且配置了 v6 探针时补测一次 IPv6。
-    2026-11-19 实测 v4 上游 12%~14% 丢包而 v6 0 丢包, 单测 v4 会把
-    路径劣化误判成掉线, 触发多余的门户登录。
+                   detect_url_v6="", detect_urls=None, source_ip=None,
+                   source_ipv6="", strict_source=False):
+    """多点外网连通探测 (强制 ProxyHandler({}) 直连 + 可绑源 IP):
+    204=通; 200 且正文/终址无门户特征=通; 302/超时=不通。
+
+    交叉核验策略:
+      - 逐个探测独立 IPv4 端点 (detect_urls 或 detect_url), 任一成功即判定外网连通,
+        避免单个外部目标抖动导致误重登;
+      - 所有独立 IPv4 端点均失败且配置了 detect_url_v6 时补测一次 IPv6
+        (2026-11-19 实测 v4 上游丢包而 v6 正常);
+      - 全部端点均失败才判定本轮探测失败, 返回包含各端点失败原因的摘要。
 
     返回 (ok, reason)。探针失败只是"疑似掉线", 调用方必须再用 online_list 复核。
     """
@@ -633,24 +709,40 @@ def probe_internet(detect_url, portal_ip, *, timeout=PROBE_TIMEOUT,
             return True, "probe 200 OK"
         return False, f"captive portal 页面特征 (HTTP {status})"
 
-    ok, reason = _once(detect_url, False)
-    if ok or not detect_url_v6:
-        return ok, reason
+    if detect_urls is not None:
+        urls = _parse_detect_urls(detect_urls, legacy_url=detect_url)
+    elif str(detect_url or "").strip():
+        urls = (str(detect_url).strip(),)
+    else:
+        urls = DEFAULT_DETECT_URLS
+
+    failures = []
+    for url in urls:
+        ok, reason = _once(url, False)
+        if ok:
+            if failures:
+                return True, f"{reason} ({url}); 前序端点失败: {'; '.join(failures)}"
+            return True, reason if len(urls) == 1 else f"{reason} ({url})"
+        failures.append(f"{url}: {reason}" if len(urls) > 1 else reason)
+
+    v4_summary = "; ".join(failures)
+    if not detect_url_v6:
+        return False, v4_summary
     if strict_source:
         if not source_ipv6:
             if nau_core is None:
-                return False, f"{reason}; 严格源模式跳过 IPv6 补测 (nau_core 不可用)"
+                return False, f"{v4_summary}; 严格源模式跳过 IPv6 补测 (nau_core 不可用)"
             try:
                 source_ipv6 = nau_core.local_ipv6_for(source_ip) or ""
             except Exception as exc:
                 source_ipv6 = ""
                 log("WARN", f"查询源 IPv4 {source_ip} 的同网卡 IPv6 失败: {exc}")
         if not source_ipv6:
-            return False, f"{reason}; 严格源模式跳过 IPv6 补测 (源 {source_ip} 无同网卡 IPv6)"
+            return False, f"{v4_summary}; 严格源模式跳过 IPv6 补测 (源 {source_ip} 无同网卡 IPv6)"
     ok6, reason6 = _once(detect_url_v6, True, source_ipv6)
     if ok6:
-        return True, f"IPv4 不通 [{reason}] / IPv6 正常 [{reason6}]"
-    return False, f"{reason}; IPv6 亦不通 [{reason6}]"
+        return True, f"IPv4 不通 [{v4_summary}] / IPv6 正常 [{reason6}]"
+    return False, f"{v4_summary}; IPv6 亦不通 [{reason6}]"
 
 
 def build_auth_config(settings, portal_ip=None):
@@ -761,10 +853,17 @@ def verify_portal_session(settings, local_ip):
 
 
 def probe_internet_reason(settings, local_ip, *, source_ipv6="", strict_source=False):
-    """按 Settings 发起一次外网探针, 返回 (ok, reason)。"""
-    return probe_internet(settings.detect_url, settings.portal_ip,
-                          detect_url_v6=settings.detect_url_v6, source_ip=local_ip,
-                          source_ipv6=source_ipv6, strict_source=strict_source)
+    """按 Settings 发起一次多点外网探针, 返回 (ok, reason)。"""
+    configured_urls = getattr(settings, "detect_urls", ()) or ()
+    kwargs = {
+        "detect_url_v6": settings.detect_url_v6,
+        "source_ip": local_ip,
+        "source_ipv6": source_ipv6,
+        "strict_source": strict_source,
+    }
+    if configured_urls:
+        kwargs["detect_urls"] = configured_urls
+    return probe_internet(settings.detect_url, settings.portal_ip, **kwargs)
 
 
 def _login_with_jitter(settings, local_ip, *, sleep_fn=None, random_fn=None):
@@ -915,8 +1014,10 @@ class Channel:
 class FailoverController:
     """纯内存双通道控制器；不读写 HOME 状态文件。"""
 
-    LOGIN_WINDOW_SECONDS = 600
-    MAX_LOGINS_PER_WINDOW = 4
+    LOGIN_WINDOW_SECONDS = DEFAULT_LOGIN_WINDOW_SECONDS
+    MAX_LOGINS_PER_WINDOW = DEFAULT_MAX_LOGINS_PER_WINDOW
+    MAX_SWITCHES_PER_WINDOW = DEFAULT_MAX_SWITCHES_PER_WINDOW
+    CIRCUIT_OPEN_SECONDS = DEFAULT_CIRCUIT_OPEN_SECONDS
 
     def __init__(self, settings, now_fn=time.monotonic, route_fn=apply_route_metrics,
                  sleep_fn=time.sleep, random_fn=random.uniform):
@@ -928,6 +1029,12 @@ class FailoverController:
         self.random_fn = random_fn
         self.now = float(now_fn())
         self.login_times = []
+        self.switch_times = []
+        self.circuit_open = False
+        self.circuit_open_until = 0.0
+        self.circuit_open_reason = ""
+        self._recovery_probe_pending = False
+        self._last_ips = {}
         self.channels = {
             "primary": Channel("primary", self.policy.primary_iface,
                                 state=ChannelState.PROBING),
@@ -938,14 +1045,69 @@ class FailoverController:
         self._released_backup_ip = None
         self.needs_quick_recheck = False
 
+    def _window_seconds(self):
+        return max(1, int(getattr(self.policy, "login_window_seconds", self.LOGIN_WINDOW_SECONDS)
+                          or self.LOGIN_WINDOW_SECONDS))
+
+    def _max_logins(self):
+        return max(1, int(getattr(self.policy, "max_logins_per_window", self.MAX_LOGINS_PER_WINDOW)
+                          or self.MAX_LOGINS_PER_WINDOW))
+
+    def _max_switches(self):
+        return max(1, int(getattr(self.policy, "max_switches_per_window", self.MAX_SWITCHES_PER_WINDOW)
+                          or self.MAX_SWITCHES_PER_WINDOW))
+
+    def _circuit_cooldown(self):
+        return max(1, int(getattr(self.policy, "circuit_open_seconds", self.CIRCUIT_OPEN_SECONDS)
+                          or self.CIRCUIT_OPEN_SECONDS))
+
+    def _prune_windows(self):
+        cutoff = self.now - self._window_seconds()
+        self.login_times = [stamp for stamp in self.login_times if stamp > cutoff]
+        self.switch_times = [stamp for stamp in self.switch_times if stamp > cutoff]
+
+    def _open_circuit(self, reason):
+        self._prune_windows()
+        cooldown = self._circuit_cooldown()
+        self.circuit_open = True
+        self.circuit_open_until = self.now + cooldown
+        self.circuit_open_reason = reason
+        self._recovery_probe_pending = False
+        self.needs_quick_recheck = False
+        log("ERROR",
+            f"CIRCUIT_OPEN 熔断已开启: reason={reason} cooldown={cooldown}s "
+            f"logins={len(self.login_times)}/{self._max_logins()} "
+            f"switches={len(self.switch_times)}/{self._max_switches()} "
+            f"window={self._window_seconds()}s (停止自动重认证与切网)")
+
+    def _close_circuit(self, trigger, detail=""):
+        self.circuit_open = False
+        self.circuit_open_until = 0.0
+        self.circuit_open_reason = ""
+        self._prune_windows()
+        still_saturated = (
+            len(self.login_times) >= self._max_logins()
+            or len(self.switch_times) >= self._max_switches()
+        )
+        self._recovery_probe_pending = (trigger == "link_reconnect") or still_saturated
+        log("INFO", f"CIRCUIT_OPEN 熔断已解除: trigger={trigger} detail={detail or 'ok'}，执行单次恢复探测")
+
     def _refresh_ips(self):
-        for channel in self.channels.values():
-            channel.ip = _iface_ipv4(channel.iface) or ""
-            if channel.ip and not _is_virtual_ip(channel.ip):
-                continue
-            if channel.ip:
-                log("WARN", f"通道 {channel.iface} IPv4 {channel.ip} 属虚拟地址，按无链路处理")
-            channel.ip = ""
+        reconnected = []
+        for role, channel in self.channels.items():
+            raw_ip = _iface_ipv4(channel.iface) or ""
+            if raw_ip and not _is_virtual_ip(raw_ip):
+                channel.ip = raw_ip
+            else:
+                if raw_ip:
+                    log("WARN", f"通道 {channel.iface} IPv4 {raw_ip} 属虚拟地址，按无链路处理")
+                channel.ip = ""
+            if role in self._last_ips:
+                prev_ip = self._last_ips[role]
+                if channel.ip and channel.ip != prev_ip:
+                    reconnected.append(f"{channel.iface}:{prev_ip or 'none'}->{channel.ip}")
+            self._last_ips[role] = channel.ip
+        return reconnected
 
     def _expire(self, channel):
         if channel.state is ChannelState.COOLDOWN and channel.cooldown_until <= self.now:
@@ -1051,14 +1213,30 @@ class FailoverController:
 
     def _activate(self, channel):
         self._ensure_route_metrics(channel)
+        switched = channel.role != self.active_role
         channel.state = ChannelState.ACTIVE
         channel.fail_streak = channel.link_fail_streak = channel.auth_fail_streak = 0
         channel.cooldown_streak = channel.ban_streak = 0
         channel.cooldown_until = channel.ban_until = 0.0
         self.active_role = channel.role
+        if switched:
+            self._record_switch()
         if channel.role == "backup":
             self._released_backup_ip = None
         log("INFO", f"当前通道切换为 {channel.role}={channel.iface} (ip={channel.ip})")
+
+    def _can_switch(self, target_role):
+        self._prune_windows()
+        if len(self.switch_times) >= self._max_switches():
+            self._open_circuit(
+                f"switch_limit_reached ({len(self.switch_times)}/{self._max_switches()} "
+                f"in {self._window_seconds()}s, target={target_role})")
+            return False
+        return True
+
+    def _record_switch(self):
+        self._prune_windows()
+        self.switch_times.append(self.now)
 
     def _switch_from_active(self, banned=False):
         old = self.channels[self.active_role]
@@ -1066,6 +1244,8 @@ class FailoverController:
         candidate = self._candidate()
         if candidate is None:
             log("ERROR", f"无可用备用通道，保留 active_role={self.active_role}")
+            return False
+        if not self._can_switch(candidate.role):
             return False
         self._ensure_route_metrics(candidate)
         event, _reason = self._attempt(candidate, allow_login=True)
@@ -1085,16 +1265,26 @@ class FailoverController:
                         "可能串通道；所有请求仍显式绑定源 IP")
 
     def _login(self, channel):
-        self.login_times = [stamp for stamp in self.login_times
-                            if stamp > self.now - self.LOGIN_WINDOW_SECONDS]
-        if len(self.login_times) >= self.MAX_LOGINS_PER_WINDOW:
-            log("WARN", f"全局登录窗口熔断: {self.LOGIN_WINDOW_SECONDS // 60} 分钟内已达 {self.MAX_LOGINS_PER_WINDOW} 次外层登录，本轮跳过认证")
+        self._prune_windows()
+        is_recovery = self._recovery_probe_pending
+        if not is_recovery and len(self.login_times) >= self._max_logins():
+            self._open_circuit(
+                f"login_limit_reached ({len(self.login_times)}/{self._max_logins()} "
+                f"in {self._window_seconds()}s)")
             return LoginOutcome(ok=False, skipped=True, verified=False,
-                                message="全局登录窗口熔断")
+                                message="CIRCUIT_OPEN 全局登录窗口熔断")
         outcome = _login_with_jitter(
             self.settings, channel.ip, sleep_fn=self.sleep_fn, random_fn=self.random_fn)
         if not outcome.skipped:
             self.login_times.append(self.now)
+            if is_recovery:
+                self._recovery_probe_pending = False
+                if not outcome.ok or outcome.verified is not True:
+                    self._open_circuit("recovery_login_failed")
+            elif (not outcome.ok or outcome.verified is not True) and len(self.login_times) >= self._max_logins():
+                self._open_circuit(
+                    f"login_limit_reached ({len(self.login_times)}/{self._max_logins()} "
+                    f"in {self._window_seconds()}s)")
         return outcome
 
     def _attempt(self, channel, allow_login):
@@ -1160,16 +1350,49 @@ class FailoverController:
     def run_once(self):
         self.needs_quick_recheck = False
         self.now = float(self.now_fn())
-        self._refresh_ips()
+        self._prune_windows()
+        reconnected = self._refresh_ips()
+
+        if self.circuit_open:
+            if self.now >= self.circuit_open_until:
+                self._close_circuit("cooldown_expired", self.circuit_open_reason)
+                for ch in self.channels.values():
+                    if ch.state in (ChannelState.COOLDOWN, ChannelState.BANNED):
+                        ch.state = ChannelState.STANDBY
+                        ch.cooldown_until = ch.ban_until = 0.0
+                if self.channels[self.active_role].state is ChannelState.STANDBY:
+                    self.channels[self.active_role].state = ChannelState.PROBING
+            elif reconnected:
+                self._close_circuit("link_reconnect", ", ".join(reconnected))
+                for ch in self.channels.values():
+                    if ch.state in (ChannelState.COOLDOWN, ChannelState.BANNED):
+                        ch.state = ChannelState.STANDBY
+                        ch.cooldown_until = ch.ban_until = 0.0
+                if self.channels[self.active_role].state is ChannelState.STANDBY:
+                    self.channels[self.active_role].state = ChannelState.PROBING
+            else:
+                remaining = max(0, int(round(self.circuit_open_until - self.now)))
+                log("WARN",
+                    f"CIRCUIT_OPEN 熔断冷却中: reason={self.circuit_open_reason} "
+                    f"remaining={remaining}s "
+                    f"logins={len(self.login_times)}/{self._max_logins()} "
+                    f"switches={len(self.switch_times)}/{self._max_switches()} "
+                    f"(跳过自动重认证与切网)")
+                return False
+
         active = self.channels[self.active_role]
         was_waiting = active.state in (ChannelState.COOLDOWN, ChannelState.BANNED)
         self._expire(active)
         if active.state in (ChannelState.COOLDOWN, ChannelState.BANNED):
             candidate = self._candidate()
             if candidate is not None:
+                if not self._can_switch(candidate.role):
+                    return False
+                self._record_switch()
                 self._ensure_route_metrics(candidate)
                 event, _reason = self._attempt(candidate, allow_login=True)
                 if event in ("ONLINE_OK", "LOGIN_OK"):
+                    self._recovery_probe_pending = False
                     self._activate(candidate)
                     return True
                 self._enter_cooldown(candidate, banned=event == "LOGIN_BANNED")
@@ -1193,9 +1416,12 @@ class FailoverController:
                         log("INFO", f"主通道健康防抖 {primary.stable_cycles}/"
                                     f"{self.policy.wired_stable_cycles}，保持备通道 ACTIVE")
                     else:
+                        if not self._can_switch("primary"):
+                            return False
                         self._ensure_route_metrics(primary)
                         event, _reason = self._attempt(primary, allow_login=True)
                         if event in ("ONLINE_OK", "LOGIN_OK"):
+                            self._recovery_probe_pending = False
                             self._activate(primary)
                             backup = self.channels["backup"]
                             backup.state = ChannelState.STANDBY
@@ -1213,6 +1439,7 @@ class FailoverController:
         allow_login = active.state in (ChannelState.PROBING, ChannelState.ACTIVE)
         event, reason = self._attempt(active, allow_login=allow_login)
         if event in ("ONLINE_OK", "LOGIN_OK"):
+            self._recovery_probe_pending = False
             if active.state is not ChannelState.ACTIVE:
                 self._activate(active)
             else:
@@ -1221,6 +1448,10 @@ class FailoverController:
             if active.role == "primary" and active.state is ChannelState.ACTIVE:
                 self._release_backup_session_once(self.channels["backup"])
             return True
+        if self.circuit_open:
+            return False
+        if self._recovery_probe_pending:
+            self._recovery_probe_pending = False
         if event == "LINK_DOWN":
             active.link_fail_streak += 1
             if active.link_fail_streak < self.policy.link_fail_threshold:
@@ -1264,8 +1495,128 @@ def run_failover_daemon(settings):
 
 # ==================== 守护主循环 ====================
 
-def run_cycle(settings):
-    """单轮保活: 链路探测 -> 外网探针 -> 门户复核 -> (确认掉线才) 登录。
+class SingleChannelGuard:
+    """单通道保活防抖与 CIRCUIT_OPEN 熔断护栏（供守护循环使用，--once 不受影响）。"""
+
+    def __init__(self, fail_threshold=DEFAULT_PROBE_FAIL_THRESHOLD,
+                 login_window_seconds=DEFAULT_LOGIN_WINDOW_SECONDS,
+                 max_logins_per_window=DEFAULT_MAX_LOGINS_PER_WINDOW,
+                 circuit_open_seconds=DEFAULT_CIRCUIT_OPEN_SECONDS,
+                 now_fn=time.monotonic):
+        self.fail_threshold = max(1, int(fail_threshold or DEFAULT_PROBE_FAIL_THRESHOLD))
+        self.login_window_seconds = max(1, int(login_window_seconds or DEFAULT_LOGIN_WINDOW_SECONDS))
+        self.max_logins_per_window = max(1, int(max_logins_per_window or DEFAULT_MAX_LOGINS_PER_WINDOW))
+        self.circuit_open_seconds = max(1, int(circuit_open_seconds or DEFAULT_CIRCUIT_OPEN_SECONDS))
+        self.now_fn = now_fn
+        self.fail_streak = 0
+        self.login_times = []
+        self.circuit_open = False
+        self.circuit_open_until = 0.0
+        self.circuit_open_reason = ""
+        self._recovery_probe_pending = False
+        self._last_ip = None
+
+    def _prune(self, now):
+        cutoff = now - self.login_window_seconds
+        self.login_times = [stamp for stamp in self.login_times if stamp > cutoff]
+
+    def _open_circuit(self, now, reason):
+        self._prune(now)
+        self.circuit_open = True
+        self.circuit_open_until = now + self.circuit_open_seconds
+        self.circuit_open_reason = reason
+        self._recovery_probe_pending = False
+        self.fail_streak = 0
+        log("ERROR",
+            f"CIRCUIT_OPEN 熔断已开启: reason={reason} cooldown={self.circuit_open_seconds}s "
+            f"logins={len(self.login_times)}/{self.max_logins_per_window} "
+            f"window={self.login_window_seconds}s (停止自动重认证)")
+
+    def check_entry(self, local_ip):
+        """返回 (allow_cycle, reconnected_detail)。"""
+        now = float(self.now_fn())
+        self._prune(now)
+        curr_ip = str(local_ip or "")
+        reconnected = ""
+        if self._last_ip is not None and curr_ip and curr_ip != self._last_ip:
+            reconnected = f"{self._last_ip or 'none'}->{curr_ip}"
+        self._last_ip = curr_ip
+
+        if not self.circuit_open:
+            return True, reconnected
+
+        if now >= self.circuit_open_until:
+            reason = self.circuit_open_reason
+            self.circuit_open = False
+            self.circuit_open_until = 0.0
+            self.circuit_open_reason = ""
+            self._prune(now)
+            self._recovery_probe_pending = len(self.login_times) >= self.max_logins_per_window
+            log("INFO", f"CIRCUIT_OPEN 熔断已解除: trigger=cooldown_expired detail={reason}，执行单次恢复探测")
+            return True, reconnected
+        if reconnected:
+            self.circuit_open = False
+            self.circuit_open_until = 0.0
+            self.circuit_open_reason = ""
+            self._recovery_probe_pending = True
+            log("INFO", f"CIRCUIT_OPEN 熔断已解除: trigger=link_reconnect detail={reconnected}，执行单次恢复探测")
+            return True, reconnected
+
+        remaining = max(0, int(round(self.circuit_open_until - now)))
+        log("WARN",
+            f"CIRCUIT_OPEN 熔断冷却中: reason={self.circuit_open_reason} "
+            f"remaining={remaining}s logins={len(self.login_times)}/{self.max_logins_per_window} "
+            f"(跳过自动重认证)")
+        return False, reconnected
+
+    def mark_healthy(self):
+        self.fail_streak = 0
+        self._recovery_probe_pending = False
+
+    def should_login_on_failure(self):
+        """返回 (should_login, reason)；连续失败未达防抖阈值时暂不认证。"""
+        if self._recovery_probe_pending:
+            return True, "recovery_probe"
+        self.fail_streak += 1
+        if self.fail_streak < self.fail_threshold:
+            return False, f"连续探测失败 {self.fail_streak}/{self.fail_threshold}"
+        return True, f"连续探测失败 {self.fail_streak}/{self.fail_threshold}"
+
+    def can_attempt_login(self):
+        now = float(self.now_fn())
+        self._prune(now)
+        if self._recovery_probe_pending:
+            return True
+        if len(self.login_times) >= self.max_logins_per_window:
+            self._open_circuit(
+                now,
+                f"login_limit_reached ({len(self.login_times)}/{self.max_logins_per_window} "
+                f"in {self.login_window_seconds}s)")
+            return False
+        return True
+
+    def record_login(self, succeeded):
+        now = float(self.now_fn())
+        self._prune(now)
+        self.login_times.append(now)
+        if self._recovery_probe_pending:
+            self._recovery_probe_pending = False
+            if not succeeded:
+                self._open_circuit(now, "recovery_login_failed")
+            else:
+                self.fail_streak = 0
+            return
+        if succeeded:
+            self.fail_streak = 0
+        elif len(self.login_times) >= self.max_logins_per_window:
+            self._open_circuit(
+                now,
+                f"login_limit_reached ({len(self.login_times)}/{self.max_logins_per_window} "
+                f"in {self.login_window_seconds}s)")
+
+
+def run_cycle(settings, guard=None):
+    """单轮保活: 链路探测 -> 多点外网探针 -> 门户复核 -> (确认掉线才) 登录。
 
     关键顺序 (需求 8): 探针失败**不等于**掉线。探针被上游丢包打偏时,
     若直接登录会在门户侧制造一次无意义的重认证, 甚至把正常会话踢掉。
@@ -1273,14 +1624,23 @@ def run_cycle(settings):
     复核过程中若查询本身失败 (TransportError), 同样按"未确认在线"处理,
     但仍会走登录流程, 因为此时外网探针已经明确不通。
 
+    guard 为 None 时保持单次即触发登录契约（供 --once 与既有单测使用）；
+    守护常驻模式传入 SingleChannelGuard 启用连续失败防抖与 CIRCUIT_OPEN 熔断冷却。
+
     返回 CycleResult。
     """
     local_ip = detect_local_ip(settings.portal_ip, iface=settings.iface)
+    if guard is not None:
+        allow, _reconnected = guard.check_entry(local_ip)
+        if not allow:
+            return CycleResult.CIRCUIT_OPEN
     if local_ip is None:
         return CycleResult.NO_LINK
 
     ok, reason = probe_internet_reason(settings, local_ip)
     if ok:
+        if guard is not None:
+            guard.mark_healthy()
         return CycleResult.ONLINE
 
     # 探针失败: 先用 online_list 复核, 避免把上游劣化误判成掉线
@@ -1298,19 +1658,38 @@ def run_cycle(settings):
             portal_online = False
         else:
             if portal_online:
+                if guard is not None:
+                    guard.mark_healthy()
                 log("INFO", f"探针失败但门户仍在线 ({check_reason}); "
                             f"判为上游劣化, 本轮不登录 (ip={local_ip})")
                 return CycleResult.ONLINE
+
+    if guard is not None:
+        should_login, debounce_reason = guard.should_login_on_failure()
+        if not should_login:
+            log("WARN", f"外网探测失败 [{reason}] (ip={local_ip}), {debounce_reason}，暂不触发认证")
+            return CycleResult.DEGRADED
+        if not guard.can_attempt_login():
+            return CycleResult.CIRCUIT_OPEN
 
     log("WARN", f"外网探测失败 [{reason}] (ip={local_ip}), 门户确认不在线, 尝试门户登录...")
     outcome = _login_with_jitter(settings, local_ip)
     login_ok, login_msg, already = outcome.ok, outcome.message, outcome.skipped
     if not login_ok or outcome.verified is False:
+        if guard is not None and not already:
+            guard.record_login(False)
+            if guard.circuit_open:
+                log("ERROR", f"门户登录失败: {login_msg}")
+                return CycleResult.CIRCUIT_OPEN
         log("ERROR", f"门户登录失败: {login_msg}")
         return CycleResult.LOGIN_FAIL
     if already:
+        if guard is not None:
+            guard.mark_healthy()
         log("INFO", f"外网连通，门户判定已在线, 跳过登录: {login_msg}")
         return CycleResult.ONLINE
+    if guard is not None:
+        guard.record_login(True)
     log("INFO", f"门户登录成功: {login_msg}")
     log("INFO", verify_portal_session(settings, local_ip))
     return CycleResult.LOGIN_OK
@@ -1324,9 +1703,19 @@ def run_daemon(settings):
     interval = settings.check_interval
     backoff = interval
     cycles = 0
+    probes_display = ", ".join(settings.detect_urls or (settings.detect_url,))
+    guard = SingleChannelGuard(
+        fail_threshold=settings.probe_fail_threshold,
+        login_window_seconds=settings.failover.login_window_seconds,
+        max_logins_per_window=settings.failover.max_logins_per_window,
+        circuit_open_seconds=settings.failover.circuit_open_seconds,
+    )
     log("INFO", "=" * 52)
     log("INFO", f"NAU-AutoLogin keepalive started (Linux) portal={settings.portal_ip} user={settings.username}")
-    log("INFO", f"probe={settings.detect_url} probe_v6={settings.detect_url_v6} interval={interval}s")
+    log("INFO", f"probes=[{probes_display}] probe_v6={settings.detect_url_v6} interval={interval}s")
+    log("INFO", f"guard: probe_fail_threshold={guard.fail_threshold} "
+                f"max_logins={guard.max_logins_per_window}/{guard.login_window_seconds}s "
+                f"circuit_open={guard.circuit_open_seconds}s")
     log("INFO", f"auth=CAS OAuth (nau_auth) use_proxy={settings.use_proxy} "
                 f"max_captcha_retry={settings.max_captcha_retry}")
     report_auth_dependencies()
@@ -1338,7 +1727,7 @@ def run_daemon(settings):
     while True:
         result = None
         try:
-            result = run_cycle(settings)
+            result = run_cycle(settings, guard=guard)
         except Exception as exc:  # 顶层兜底: 守护进程须存活, Restart=always 是最后防线
             log("ERROR", f"保活周期异常: {exc!r}")
         if result is CycleResult.ONLINE:
@@ -1349,6 +1738,10 @@ def run_daemon(settings):
         elif result in (CycleResult.LOGIN_OK, CycleResult.ALREADY_ONLINE):
             backoff = interval
             cycles = 0
+        elif result is CycleResult.DEGRADED:
+            backoff = MIN_CHECK_INTERVAL
+        elif result is CycleResult.CIRCUIT_OPEN:
+            backoff = interval
         elif result is CycleResult.NO_LINK:
             backoff = MIN_CHECK_INTERVAL  # wlan 未就绪, 快速轮询等待关联
             log("WARN", f"无到门户的路由, {backoff}s 后重查链路")
